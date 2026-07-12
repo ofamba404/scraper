@@ -1,0 +1,47 @@
+# {section-name}
+
+## DOM anchor
+- Section ID: `{section-id}`
+- data-section-type: `{section-type}`
+- Source file: `extracted/.../sections/{file}.html`
+
+## Colors
+### Text colors (computed)
+- `rgb(...)` — `.semantic-class` <!-- from computed-tokens.json -->
+
+### Background colors
+- `rgb(...)` — `.semantic-class`
+
+## Typography (computed)
+- `size / line-height Font, fallbacks` — `.semantic-class`
+
+### Font-family stacks (CSS variables, styles.css :root)
+- `--font-sans`: ...
+
+## Spacing
+### Computed (from computed-tokens.json)
+- `.class`: padding `...`, margin `...`, gap `...`
+
+### Breakpoint-specific rules
+#### `@media (min-width: 48rem)`
+```css
+/* paste from styles.css */
+```
+
+## Section data attributes (behavior hints)
+- `data-autoplay-delay`: `4000`
+
+## Assets
+- `clone/assets/images/hero-mobile.jpg` ← from `asset-manifest.json` localPath
+
+## Interactions
+### Desktop (interactions-desktop.json)
+- `{selector}` class: `old` → `new` (duration, likely JS tween)
+
+### Mobile (interactions-mobile.json)
+- ...
+
+## Build notes
+- Semantic classes: `.hero__title`, `.hero__cta`
+- Gate hover with `matchMedia('(hover: hover)')`
+- <!-- CHECK: resolve any unknown values before marking done -->

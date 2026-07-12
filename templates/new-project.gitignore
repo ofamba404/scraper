@@ -1,0 +1,8 @@
+node_modules/
+extracted/
+tmp-*
+*.log
+.DS_Store
+Thumbs.db
+verify.spec.js-snapshots/
+scraper/tools/verify.spec.js-snapshots/

@@ -1,0 +1,36 @@
+{
+  "siteName": "my-site-clone",
+  "origin": "https://www.example.com",
+  "crawl": {
+    "maxPagesDefault": 15,
+    "skipPathPatterns": [
+      "/cart",
+      "/checkout",
+      "/account",
+      "/admin",
+      "/api/"
+    ]
+  },
+  "extraction": {
+    "sectionRootSelector": "[id^=\"shopify-section\"]",
+    "sectionTypeAttribute": "data-section-type",
+    "hydrationMinHtmlLength": 80,
+    "productPagePathPattern": "/products/[^/]+"
+  },
+  "clone": {
+    "pathMap": {
+      "/search": "search.html"
+    },
+    "builtProducts": [],
+    "rootPages": ["index.html", "search.html"],
+    "chromeSections": ["header", "footer"],
+    "sharedDeferScripts": [
+      "js/shared/dom-utils.js",
+      "js/shared/scroll-lock.js"
+    ]
+  },
+  "verify": {
+    "baseUrl": "http://127.0.0.1:5500",
+    "maxDiffPixelRatio": 0.02
+  }
+}

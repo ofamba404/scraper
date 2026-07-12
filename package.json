@@ -1,0 +1,20 @@
+{
+  "name": "site-clone-scraper",
+  "private": true,
+  "type": "module",
+  "description": "Website-agnostic scrape-to-clone toolkit",
+  "scripts": {
+    "extract:page": "node tools/extract-page.mjs",
+    "extract:crawl": "node tools/crawl-site.mjs",
+    "extract:pages": "node tools/extract-pages.mjs",
+    "extract:validate": "node tools/validate-extraction.mjs",
+    "spec:draft": "node tools/generate-spec-draft.mjs",
+    "verify:visual": "npx playwright test tools/verify.spec.js"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.61.1",
+    "pixelmatch": "^7.2.0",
+    "playwright": "^1.61.1",
+    "pngjs": "^7.0.0"
+  }
+}

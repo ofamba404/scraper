@@ -1,0 +1,77 @@
+{
+  "$schema": "Site-specific hooks for the scraper toolkit. Copy to project root as site.config.json and edit.",
+  "siteName": "example-site",
+  "origin": "https://www.example.com",
+  "crawl": {
+    "maxPagesDefault": 15,
+    "skipPathPatterns": [
+      "/cart",
+      "/checkout",
+      "/account",
+      "/challenge",
+      "/password",
+      "/admin",
+      "/apps/",
+      "/policies/",
+      "/cdn/",
+      "/api/"
+    ],
+    "urlPriority": [
+      { "pattern": "^/$", "score": 0 },
+      { "pattern": "^/collections/", "score": 10 },
+      { "pattern": "^/products/", "score": 20 },
+      { "pattern": "^/pages/", "score": 30 },
+      { "pattern": "^/blog", "score": 40 }
+    ]
+  },
+  "extraction": {
+    "sectionRootSelector": "[id^=\"shopify-section\"]",
+    "sectionTypeAttribute": "data-section-type",
+    "hydrationMinHtmlLength": 80,
+    "productPagePathPattern": "/products/[^/]+",
+    "menuToggleSelectors": [
+      "[data-header-menu-toggle]",
+      "[data-menu-toggle]",
+      "[class*=\"menu-toggle\"]",
+      "[class*=\"hamburger\"]"
+    ],
+    "navLinkSelectors": [
+      "[data-testid^=\"desktop-nav-link\"]",
+      "nav a",
+      "header a"
+    ],
+    "blockedPopupSelectors": [
+      "[data-testid=\"geofencing-modal\"]",
+      "[data-section-type=\"geofencing\"]"
+    ],
+    "blockedPopupConfirmTexts": ["confirm", "continue"],
+    "themeAssetPathPattern": "/assets/|/t/\\d+/assets/"
+  },
+  "clone": {
+    "pathMap": {
+      "/": "index.html",
+      "/search": "search.html"
+    },
+    "builtProducts": [],
+    "rootPages": ["index.html", "search.html"],
+    "chromeSections": ["global-banner", "header", "cart-drawer", "post-atc-modal"],
+    "vendorScripts": [
+      "vendor/gsap.min.js",
+      "vendor/ScrollTrigger.min.js",
+      "vendor/swiper-bundle.min.js"
+    ],
+    "sharedDeferScripts": [
+      "js/shared/dom-utils.js",
+      "js/shared/scroll-lock.js"
+    ]
+  },
+  "verify": {
+    "baseUrl": "http://127.0.0.1:5500",
+    "breakpoints": [
+      { "name": "mobile", "width": 390, "height": 844 },
+      { "name": "tablet", "width": 768, "height": 1024 },
+      { "name": "desktop", "width": 1440, "height": 900 }
+    ],
+    "maxDiffPixelRatio": 0.02
+  }
+}
