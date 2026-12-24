@@ -1,12 +1,12 @@
 # Scraper toolkit
 
-Website-agnostic kit for high-fidelity static site clones. Extracted from the Allbirds clone project and generalized for reuse.
+Website-agnostic kit for high-fidelity static site clones. This folder is the **scrape-site** Cursor skill (`~/.cursor/skills/scrape-site`). Do **not** git clone it from GitHub.
 
-**Start here:** [MANUAL.md](MANUAL.md) — full instructional guide from setup through deploy.
+**Agents:** read [SKILL.md](SKILL.md) first. **1:1 clones:** [MANUAL.md](MANUAL.md).
 
 ## Quick start (new project)
 
-1. **Copy this folder** into your new project root as `/scraper/`.
+1. **Inspiration extract:** run tools from this skill (see SKILL.md). **1:1 clone:** copy this folder into the project as `/scraper/` (exclude `node_modules/`, `SKILL.md`).
 2. **Copy templates:**
    ```bash
    cp scraper/templates/site.config.example.json site.config.json
@@ -39,11 +39,15 @@ See `docs/NEW-PROJECT-SETUP.md` for the full checklist.
 | Path | Purpose |
 |------|---------|
 | `AGENTS.md` | Improved agent/build rules (copy to project root) |
-| `tools/extract-page.mjs` | Full-page Playwright extraction (desktop + mobile) |
+| `tools/extract-page.mjs` | Full-page Playwright extraction (desktop + mobile) + inspiration index |
+| `lib/inspo-capture.mjs` | Section screenshots, type scale, resolved tokens, Rive/GSAP/nav chrome |
 | `tools/crawl-site.mjs` | Sitemap/link discovery + batch extract |
 | `tools/extract-pages.mjs` | Extract a explicit URL list |
 | `tools/generate-spec-draft.mjs` | Auto-draft `specs/*.spec.md` from extracted JSON |
 | `tools/validate-extraction.mjs` | Pre-flight quality checks |
+| `tools/capture-motion.mjs` | Frame-by-frame intro, open/close and scroll captures at phone/tablet/desktop + `motion-index.md` |
+| `tools/port-brief.mjs` | Writes `PORT-BRIEF.md`: fonts, palette, spacing, type scale, motion inventory, breakpoints, OFF-LIMITS assets |
+| `tools/compare.mjs` | Source vs port: side-by-side + pixel diff at rest and mid-scroll (window and inner), font report |
 | `tools/verify.spec.js` | Visual regression vs baselines |
 | `lib/assemble-page.mjs` | Fragment → full HTML page builder |
 | `lib/rewrite-clone-links.mjs` | Production URL → local path rewriting |

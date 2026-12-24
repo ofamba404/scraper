@@ -23,6 +23,8 @@ Portable playbook for high-fidelity static clones. Pair this file with `/scraper
 6. VERIFY   →  scraper/tools/verify.spec.js + targeted Playwright probes
 ```
 
+**Using a scrape as inspiration (not a 1:1 clone):** Homespital/Tia/Maven showed that `styles.css` + `computed-tokens.json` are not enough. Agents asked the operator to paste DevTools CSS for footers, bento cards, CTAs, nav hide-on-scroll, and Rive heroes. After extract, **read `extracted/pages/<slug>/inspo-index.md` first**. Then section screenshots, `sections/*.styles.json`, `typography.json`, `css-variables-computed.json`, `motion.json`, and `chrome-behavior-*.json`. Do not ask for a DevTools paste if those files exist.
+
 **Higher fidelity next time:** always run validate + dual-viewport extraction before writing specs. Empty section shells and missing `interactions-mobile.json` are the top causes of wrong mobile behavior and layout drift.
 
 ## Output format (inside `/clone/` only)
@@ -83,7 +85,11 @@ Before Phase 3, confirm:
 - [ ] `validate-extraction.mjs` passes (or warnings are understood)
 - [ ] All sections in `sections-index.json` show `hydrated: true`
 - [ ] Both `interactions-desktop.json` and `interactions-mobile.json` exist
-- [ ] `css-variables.json` captured `:root` tokens
+- [ ] `inspo-index.md` exists — **read it before asking the operator for CSS**
+- [ ] `css-variables-computed.json` captured resolved `:root` tokens (not Webflow UUID names)
+- [ ] `typography.json` has a type scale; `motion.json` lists GSAP / Rive / Lenis if the live site uses them
+- [ ] `chrome-behavior-desktop.json` shows header at top vs scrolled (hide-on-scroll)
+- [ ] Section screenshots exist under `screenshots/desktop/` and `screenshots/mobile/`
 - [ ] `libraries.json` lists animation libs actually used
 - [ ] Popups/modals dismissed without navigation drift (check `page-metadata.json` URL)
 - [ ] Theme JS in `/extracted/scripts/` inspected for behavior not visible in DOM snapshots

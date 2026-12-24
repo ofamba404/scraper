@@ -79,12 +79,16 @@ async function buildSectionSpec(section, tokens, manifest, desktopIx, mobileIx) 
     ? ''
     : '\n> **WARNING:** Section shell was empty after hydration wait. Re-extract or inspect theme JS before building.\n';
 
+  const shot = section.screenshotDesktop ? `\n- Desktop screenshot: \`${section.screenshotDesktop}\`` : '';
+  const styles = section.stylesFile || (section.file ? section.file.replace(/\.html$/i, '.styles.json') : null);
+  const stylesLine = styles ? `\n- Computed styles: \`${styles}\`` : '';
+
   return `# ${title}
 
 ## DOM anchor
 - Section ID: \`${section.id ?? 'unknown'}\`
 - data-section-type: \`${section.sectionType ?? 'unknown'}\`
-- Source file: \`${section.file}\`${hydrationNote}
+- Source file: \`${section.file}\`${shot}${stylesLine}${hydrationNote}
 
 ## Colors
 ### Text / foreground (computed)
@@ -146,7 +150,14 @@ const pageSpec = `# ${meta?.title ?? 'page'} — overview
 - Sections: ${meta?.hydratedSectionCount ?? '?'}/${meta?.sectionCount ?? '?'} hydrated
 
 ## CSS variables (:root)
+Prefer \`css-variables-computed.json\` (resolved) over raw stylesheet names — Webflow DevTools copies include deleted UUID suffixes that are not usable.
 ${cssVars ? Object.entries(cssVars).slice(0, 40).map(([k, v]) => `- \`${k}\`: ${v}`).join('\n') : '- <!-- CHECK: css-variables.json missing -->'}
+
+## Inspiration index
+- Read \`inspo-index.md\` before asking the operator to paste CSS.
+- Type scale: \`typography.json\`
+- Nav hide-on-scroll: \`chrome-behavior-desktop.json\` / \`chrome-behavior-mobile.json\`
+- Rive / GSAP / canvas: \`motion.json\`
 
 ## Section specs generated
 ${sectionsIndex.map((s) => `- [${s.sectionType ?? s.file}](./${(s.sectionType || path.basename(s.file, '.html')).replace(/[^a-z0-9-]+/gi, '-')}.spec.md)`).join('\n')}

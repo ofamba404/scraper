@@ -43,6 +43,8 @@ Live website
 /clone/              ← the actual website you ship
 ```
 
+If you are **adapting** a site (Homespital ← Tia/Maven) rather than cloning it, stop after Phase 1 and work from `extracted/pages/<slug>/inspo-index.md`. That file exists so nobody has to paste DevTools CSS into chat.
+
 **Why three folders?**
 
 | Folder | Analogy |
@@ -92,7 +94,7 @@ After setup, your project should look like this:
 
 ```text
 my-site-clone/
-├── scraper/              ← this toolkit (copy from site-clone project)
+├── scraper/              ← this toolkit (copy from scrape-site skill)
 │   ├── MANUAL.md         ← you are here
 │   ├── AGENTS.md         ← rules for AI assistants building /clone/
 │   ├── tools/            ← extract, validate, spec draft, verify
@@ -120,13 +122,13 @@ my-site-clone/
 
 ### Step 4.1 — Start a new project
 
-**Option A:** Copy the whole `site-clone` repo and delete `/clone/` to start fresh.
-
-**Option B:** Create a new folder and copy only what you need:
+Copy this skill into the clone project as `/scraper/` (exclude `node_modules/` and `SKILL.md`):
 
 ```powershell
-# From site-clone project
-Copy-Item -Recurse scraper C:\Users\Admin\Desktop\Projects\my-next-clone\scraper
+$skill = "$env:USERPROFILE\.cursor\skills\scrape-site"
+Copy-Item -Recurse $skill C:\Users\Admin\Desktop\Projects\my-next-clone\scraper
+Remove-Item C:\Users\Admin\Desktop\Projects\my-next-clone\scraper\SKILL.md
+Remove-Item -Recurse -ErrorAction SilentlyContinue C:\Users\Admin\Desktop\Projects\my-next-clone\scraper\node_modules
 ```
 
 ### Step 4.2 — Copy templates
@@ -509,16 +511,23 @@ Each `extracted/pages/<slug>/` folder contains:
 
 | File | What it is | When you use it |
 |------|------------|-----------------|
+| `inspo-index.md` | Section map + where to look | **Read first** when adapting a live site |
 | `sections/*.html` | Snapshot of each page section | DOM structure reference |
-| `sections-index.json` | Section list + hydration status | Know what to spec; catch empty shells |
-| `styles.css` | All CSS rules from the page | Breakpoints, utility classes |
-| `css-variables.json` | `:root` custom properties | `global.css` tokens |
-| `computed-tokens.json` | Exact computed colors/fonts/spacing | Spec values |
+| `sections/*.styles.json` | Computed type/color/padding/size | Measurements without DevTools paste |
+| `sections-index.json` | Section list + hydration + screenshots | Know what to spec; catch empty shells |
+| `screenshots/` | Per-section desktop/mobile PNGs | Visual compare without browsing live |
+| `styles.css` | All CSS rules from the page | Breakpoints (often huge — prefer styles.json) |
+| `css-variables.json` | `:root` custom properties as authored | Token names |
+| `css-variables-computed.json` | Resolved `:root` values | Webflow / nested vars |
+| `typography.json` | Type scale grouped | Match live font size/weight |
+| `motion.json` | GSAP, Rive, Lenis, canvas | Heroes and scroll animation |
+| `chrome-behavior-*.json` | Nav at top vs scrolled | Hide-on-scroll / hamburger |
+| `computed-tokens.json` | Legacy element dump | Prefer typography.json |
 | `asset-manifest.json` | Downloaded files + where they're used | Selective asset copying |
 | `interactions-desktop.json` | Hover/scroll UI changes | Desktop behavior |
 | `interactions-mobile.json` | Tap/swipe UI changes | Mobile behavior |
-| `libraries.json` | GSAP, Swiper, etc. | Decide if you need vendor libs |
-| `scripts/*.js` | Theme JavaScript bundles | Decode behavior not visible in HTML |
+| `libraries.json` | GSAP, Swiper, Rive, Lenis | Decide if you need vendor libs |
+| `scripts/*.js` | Theme + CDN motion bundles | Decode behavior not visible in HTML |
 | `page-metadata.json` | Title, URL, section counts | Sanity check extract succeeded |
 
 ---
@@ -532,7 +541,7 @@ Each `extracted/pages/<slug>/` folder contains:
 | Extract hangs | Normal for 60–120s; wait. Do not use `networkidle`. |
 | "Page drifted during..." | A popup navigated away — re-run; dismiss modals manually on site first to learn which buttons to avoid |
 | Empty section shells | Re-extract; inspect theme JS in `extracted/scripts/` |
-| Product page mobile extract incomplete | Expected — mobile uses scroll-only; test taps manually |
+| Product page mobile extract incomplete | Off-page taps are skipped; remaining in-page taps should stay on URL; test leftover controls by hand |
 
 ### Building
 

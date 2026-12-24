@@ -3,6 +3,21 @@
 // Or import { extractPage } from './extract-page.mjs' and call it per URL.
 import { devices } from 'playwright';
 import { launchBrowser } from '../lib/playwright-browser.mjs';
+import { loadSiteConfig } from '../lib/load-site-config.mjs';
+import {
+  captureCanvases,
+  captureChromeBehavior,
+  captureComputedVariables,
+  captureInlineSvgs,
+  captureMotion,
+  capturePalette,
+  captureSectionScreenshots,
+  captureSectionStyles,
+  captureTypography,
+  collectComputedBackgroundUrls,
+  tagExtractSections,
+  writeInspoIndex,
+} from '../lib/inspo-capture.mjs';
 import fs from 'fs/promises';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -12,11 +27,56 @@ import crypto from 'crypto';
 const SKIP_ASSET_HOST_RE =
   /ojrq\.net|facebook\.com|doubleclick|googletagmanager|google-analytics|analytics\.|pixel\.|hotjar|attn\.tv|impactcdn|tiktok|pinterest|pinimg/i;
 
-const ASSET_EXT_RE = /\.(jpe?g|png|gif|webp|avif|svg|ico|woff2?|ttf|otf|eot|mp4|webm|mov)(\?|$)/i;
+const ASSET_EXT_RE = /\.(jpe?g|png|gif|webp|avif|svg|ico|woff2?|ttf|otf|eot|mp4|webm|mov|riv|wasm)(\?|$)/i;
+
+const MOTION_SCRIPT_RE = /gsap|scrolltrigger|splittext|drawsvg|lenis|rive|lottie|swiper|framer-motion|motion\.dev/i;
 
 // Collection/product pages rarely reach networkidle (analytics, lazy images).
-// load + hydration/scroll passes is enough for a faithful snapshot.
-const PAGE_GOTO_OPTIONS = { waitUntil: 'load', timeout: 120000 };
+// domcontentloaded + hydration/scroll passes is enough; Squarespace/etc often never fire `load`.
+const PAGE_GOTO_OPTIONS = { waitUntil: 'domcontentloaded', timeout: 120000 };
+
+const SWEEP_TIMEOUT_MS = 120000;
+
+function withTimeout(promise, ms, label) {
+  let timer;
+  promise.catch(() => {});
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms); }),
+  ]).finally(() => clearTimeout(timer));
+}
+
+const SAME_SITE_MAP = { no_restriction: 'None', lax: 'Lax', strict: 'Strict', unspecified: 'Lax' };
+
+// SCRAPE_COOKIES=<path to Cookie-Editor JSON export> scrapes as a signed-in user.
+// Authenticated runs are read-only: no clicks/taps, and non-GET or logout requests are aborted.
+async function loadAuthCookies() {
+  const file = process.env.SCRAPE_COOKIES;
+  if (!file) return null;
+  const raw = JSON.parse(await fs.readFile(file, 'utf8'));
+  return raw.map((c) => ({
+    name: c.name,
+    value: c.value,
+    domain: c.domain,
+    path: c.path || '/',
+    expires: c.session || !c.expirationDate ? -1 : Math.floor(c.expirationDate),
+    httpOnly: !!c.httpOnly,
+    secure: !!c.secure,
+    sameSite: SAME_SITE_MAP[c.sameSite] || 'Lax',
+  }));
+}
+
+async function applyAuth(context, cookies) {
+  await context.addCookies(cookies);
+  await context.route('**/*', (route) => {
+    const req = route.request();
+    const method = req.method();
+    if (!['GET', 'HEAD', 'OPTIONS'].includes(method) || /log-?out|sign-?out/i.test(req.url())) {
+      return route.abort();
+    }
+    return route.continue();
+  });
+}
 
 function unwrapProxyUrl(rawUrl, baseUrl) {
   const u = new URL(rawUrl, baseUrl);
@@ -35,6 +95,7 @@ function shouldCollectAsset(url) {
     if (ASSET_EXT_RE.test(u.pathname)) return true;
     // Shopify theme assets and shop files often omit extensions in path checks
     if (/\/cdn\/shop\/(files|products|t\/)/i.test(u.pathname)) return true;
+    if (/\.riv(\?|$)/i.test(u.href) || /\/cdn\.rive\.app\//i.test(u.href)) return true;
     return false;
   } catch {
     return false;
@@ -129,7 +190,10 @@ async function guardPage(page, targetUrl, phase, fn) {
   await assertExpectedPage(page, targetUrl, `after ${phase}`);
 }
 
+let READ_ONLY = false;
+
 async function closePopups(pg, { afterLoad = false } = {}) {
+  if (READ_ONLY) return;
   const dismissOnce = async () => {
     await pg.evaluate(() => {
       const isVisible = (el) => {
@@ -171,7 +235,7 @@ async function closePopups(pg, { afterLoad = false } = {}) {
         });
       }
 
-      const TEXT_MATCHES = ['confirm', 'accept', 'got it', 'i agree', 'continue', 'ok'];
+      const TEXT_MATCHES = ['confirm', 'accept', 'got it', 'i agree', 'continue', 'ok', 'no thanks', 'no, thanks'];
       document.querySelectorAll('button, a[role="button"]').forEach((el) => {
         const root = modalRoot(el);
         if (!root) return;
@@ -207,6 +271,7 @@ async function closePopups(pg, { afterLoad = false } = {}) {
       '[data-testid="geofencing-modal"] button:has(.sr-only)',
       '[data-section-type="geofencing"] button:has(.sr-only)',
       'button:has-text("Allow all")', 'button:has-text("No thanks")',
+      'a:has-text("No thanks")', 'button:has-text("No, thanks")',
       ...modalScopedSelectors,
     ];
     for (const frame of pg.frames()) {
@@ -234,23 +299,36 @@ async function closePopups(pg, { afterLoad = false } = {}) {
   }
 }
 
-async function waitForHydration(pg, { timeoutMs = 20000 } = {}) {
-  // Vue/React sections often mount into empty Shopify section shells. Wait until
-  // every data-section-type node has meaningful inner HTML, or timeout.
-  await pg.evaluate(async (timeout) => {
+async function waitForHydration(pg, {
+  timeoutMs = 20000,
+  sectionRootSelector = '[id^="shopify-section"]',
+  sectionTypeAttribute = 'data-section-type',
+  hydrationMinHtmlLength = 80,
+} = {}) {
+  // Wait until typed section shells (Shopify) or main content (generic sites)
+  // have meaningful inner HTML, or timeout.
+  await pg.evaluate(async ({ timeout, sectionRootSelector, sectionTypeAttribute, hydrationMinHtmlLength }) => {
     const deadline = Date.now() + timeout;
-    const isEmptyShell = (el) => {
-      const root = el.closest('[id^="shopify-section"]') || el;
-      const html = root.innerHTML.replace(/<!--[\s\S]*?-->/g, '').trim();
-      return html.length < 80;
-    };
+    const minLen = hydrationMinHtmlLength || 80;
     while (Date.now() < deadline) {
-      const sections = [...document.querySelectorAll('[data-section-type]')];
-      const pending = sections.filter(isEmptyShell);
-      if (!pending.length) break;
+      const typed = sectionTypeAttribute
+        ? [...document.querySelectorAll(`[${sectionTypeAttribute}]`)]
+        : [];
+      if (typed.length) {
+        const pending = typed.filter((el) => {
+          const root = el.closest(sectionRootSelector) || el;
+          const html = root.innerHTML.replace(/<!--[\s\S]*?-->/g, '').trim();
+          return html.length < minLen;
+        });
+        if (!pending.length) break;
+      } else {
+        const main = document.querySelector('main') || document.body;
+        const html = (main?.innerHTML || '').replace(/<!--[\s\S]*?-->/g, '').trim();
+        if (html.length >= minLen) break;
+      }
       await new Promise((r) => setTimeout(r, 400));
     }
-  }, timeoutMs);
+  }, { timeout: timeoutMs, sectionRootSelector, sectionTypeAttribute, hydrationMinHtmlLength });
 }
 
 async function scrollToLazyLoad(pg) {
@@ -364,117 +442,195 @@ async function preventNavigationDuringSweep(pg) {
   await pg.evaluate(() => {
     window.__cloneSweepNavBlock = (e) => {
       const a = e.target?.closest?.('a[href]');
-      if (a && !a.getAttribute('href')?.startsWith('#')) {
-        e.preventDefault();
-        e.stopPropagation();
-      }
+      if (!a) return;
+      const href = a.getAttribute('href') || '';
+      if (!href || href.startsWith('#') || href.startsWith('javascript:')) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
     };
-    document.addEventListener('click', window.__cloneSweepNavBlock, true);
-    document.addEventListener('touchend', window.__cloneSweepNavBlock, true);
+    window.__cloneSweepTypes = ['click', 'auxclick', 'pointerdown', 'touchstart', 'touchend'];
+    for (const type of window.__cloneSweepTypes) {
+      document.addEventListener(type, window.__cloneSweepNavBlock, true);
+    }
+    window.__cloneOpen = window.open;
+    window.open = () => null;
+    try {
+      const loc = window.location;
+      window.__cloneAssign = loc.assign.bind(loc);
+      window.__cloneReplace = loc.replace.bind(loc);
+      loc.assign = () => {};
+      loc.replace = () => {};
+    } catch { /* location may be unpatchable */ }
   });
 }
 
 async function restoreNavigationAfterSweep(pg) {
   await pg.evaluate(() => {
-    if (window.__cloneSweepNavBlock) {
-      document.removeEventListener('click', window.__cloneSweepNavBlock, true);
-      document.removeEventListener('touchend', window.__cloneSweepNavBlock, true);
-      delete window.__cloneSweepNavBlock;
+    if (window.__cloneSweepNavBlock && window.__cloneSweepTypes) {
+      for (const type of window.__cloneSweepTypes) {
+        document.removeEventListener(type, window.__cloneSweepNavBlock, true);
+      }
     }
-  });
+    delete window.__cloneSweepNavBlock;
+    delete window.__cloneSweepTypes;
+    if (window.__cloneOpen) {
+      window.open = window.__cloneOpen;
+      delete window.__cloneOpen;
+    }
+    try {
+      if (window.__cloneAssign) window.location.assign = window.__cloneAssign;
+      if (window.__cloneReplace) window.location.replace = window.__cloneReplace;
+    } catch { /* skip */ }
+    delete window.__cloneAssign;
+    delete window.__cloneReplace;
+  }).catch(() => {});
+}
+
+async function blockOffPageNavigations(pg, stayUrl) {
+  const stay = new URL(stayUrl);
+  const handler = async (route) => {
+    const req = route.request();
+    const frame = req.frame();
+    if (req.isNavigationRequest() && (!frame || frame === pg.mainFrame())) {
+      let next;
+      try { next = new URL(req.url()); } catch { next = null; }
+      const leaves = !next
+        || req.url() === 'about:blank'
+        || next.pathname === 'blank'
+        || next.origin !== stay.origin
+        || next.pathname !== stay.pathname;
+      if (leaves) {
+        await route.abort('aborted');
+        return;
+      }
+    }
+    await route.continue();
+  };
+  await pg.route('**/*', handler);
+  const onPopup = (popup) => { popup.close().catch(() => {}); };
+  pg.context().on('page', onPopup);
+  return async () => {
+    pg.context().off('page', onPopup);
+    await pg.unroute('**/*', handler).catch(() => {});
+  };
+}
+
+async function tapLeavesPage(el, stayUrl) {
+  return el.evaluate((node, stay) => {
+    const a = node.closest?.('a[href]') || (node.tagName === 'A' ? node : null);
+    if (!a) return false;
+    const href = a.getAttribute('href') || '';
+    if (!href || href.startsWith('#') || href.startsWith('javascript:')) return false;
+    if (a.target === '_blank') return true;
+    try {
+      const next = new URL(a.href, stay);
+      const now = new URL(stay);
+      return next.origin !== now.origin || next.pathname !== now.pathname;
+    } catch {
+      return true;
+    }
+  }, stayUrl).catch(() => true);
 }
 
 const PRODUCT_INTERACTION_SCOPE =
   '[data-section-type="main-product"], [data-section-type="product-details-v2"], [data-section-type="style-panel"], [data-section-type="product-size-chart"]';
 
-async function sweepInteractions(pg, cdpClient, useTap, { productPage = false } = {}) {
+async function sweepInteractions(pg, cdpClient, useTap, { productPage = false, stayUrl = pg.url(), readOnly = false } = {}) {
+  const unblockNav = await blockOffPageNavigations(pg, stayUrl);
   await preventNavigationDuringSweep(pg);
 
-  await pg.evaluate(() => {
-    window.__mutations = [];
-    window.__waapiCalls = [];
-    const sel = (el) => el.tagName + (el.classList?.length ? '.' + [...el.classList].join('.') : '');
-    const obs = new MutationObserver((mutations) => {
-      for (const m of mutations) {
-        if (m.type === 'attributes' && m.target.getAttribute) {
-          window.__mutations.push({ t: performance.now(), selector: sel(m.target), attr: m.attributeName, value: m.target.getAttribute(m.attributeName) });
+  try {
+    await pg.evaluate(() => {
+      window.__mutations = [];
+      window.__waapiCalls = [];
+      const sel = (el) => el.tagName + (el.classList?.length ? '.' + [...el.classList].join('.') : '');
+      const obs = new MutationObserver((mutations) => {
+        for (const m of mutations) {
+          if (m.type === 'attributes' && m.target.getAttribute) {
+            window.__mutations.push({ t: performance.now(), selector: sel(m.target), attr: m.attributeName, value: m.target.getAttribute(m.attributeName) });
+          }
+        }
+      });
+      obs.observe(document.body, { attributes: true, attributeFilter: ['style', 'class'], subtree: true });
+      const nativeAnimate = Element.prototype.animate;
+      Element.prototype.animate = function (keyframes, options) {
+        window.__waapiCalls.push({ t: performance.now(), selector: sel(this), keyframes, options });
+        return nativeAnimate.call(this, keyframes, options);
+      };
+    });
+
+    await cdpClient.send('Animation.enable');
+    const cdpAnimations = [];
+    cdpClient.on('Animation.animationStarted', (a) => cdpAnimations.push({ t: Date.now(), ...a }));
+
+    const height = await pg.evaluate(() => document.body.scrollHeight);
+    for (let y = 0; y < height; y += 200) {
+      await pg.evaluate((yy) => window.scrollTo(0, yy), y);
+      await pg.waitForTimeout(150);
+    }
+    await pg.evaluate(() => window.scrollTo(0, 0));
+
+    const pointerMatchCount = await pg.evaluate((scope) => {
+      const all = document.querySelectorAll(scope ? `${scope} *` : 'body *');
+      let count = 0;
+      for (let i = 0; i < all.length && count < 40; i++) {
+        if (getComputedStyle(all[i]).cursor === 'pointer') {
+          all[i].setAttribute('data-clone-pointer-target', String(count));
+          count++;
         }
       }
-    });
-    obs.observe(document.body, { attributes: true, attributeFilter: ['style', 'class'], subtree: true });
-    const nativeAnimate = Element.prototype.animate;
-    Element.prototype.animate = function (keyframes, options) {
-      window.__waapiCalls.push({ t: performance.now(), selector: sel(this), keyframes, options });
-      return nativeAnimate.call(this, keyframes, options);
-    };
-  });
+      return count;
+    }, productPage ? PRODUCT_INTERACTION_SCOPE : null);
+    const pointerHandles = [];
+    for (let i = 0; i < pointerMatchCount; i++) {
+      const h = await pg.$(`[data-clone-pointer-target="${i}"]`);
+      if (h) pointerHandles.push(h);
+    }
+    // Mobile: never tap off-page <a> (product cards / nav). Those native taps
+    // bypass JS preventDefault and unload the page to about:blank.
+    const interactionSelector = useTap
+      ? (productPage
+        ? `${PRODUCT_INTERACTION_SCOPE} button, ${PRODUCT_INTERACTION_SCOPE} summary, ${PRODUCT_INTERACTION_SCOPE} [role="button"]`
+        : 'button, summary, [role="button"], [aria-expanded="false"], [data-header-menu-toggle], [data-menu-toggle], [class*="menu-toggle"], [class*="hamburger"]')
+      : (productPage
+        ? `${PRODUCT_INTERACTION_SCOPE} button, ${PRODUCT_INTERACTION_SCOPE} summary, ${PRODUCT_INTERACTION_SCOPE} [role="button"]`
+        : 'a, button, [role="button"]');
+    const stdHandles = await pg.$$(interactionSelector);
+    const allHandles = [...stdHandles, ...pointerHandles].slice(0, productPage ? 40 : 80);
 
-  await cdpClient.send('Animation.enable');
-  const cdpAnimations = [];
-  cdpClient.on('Animation.animationStarted', (a) => cdpAnimations.push({ t: Date.now(), ...a }));
+    for (const el of allHandles) {
+      try {
+        if (useTap && readOnly) continue;
+        if (useTap && await tapLeavesPage(el, stayUrl)) continue;
+        if (useTap) { await el.tap({ timeout: 500 }); } else { await el.hover({ timeout: 500 }); }
+        await pg.waitForTimeout(80);
+      } catch { /* skip */ }
+    }
 
-  const height = await pg.evaluate(() => document.body.scrollHeight);
-  for (let y = 0; y < height; y += 200) {
-    await pg.evaluate((yy) => window.scrollTo(0, yy), y);
-    await pg.waitForTimeout(150);
-  }
-  await pg.evaluate(() => window.scrollTo(0, 0));
+    if (useTap && !readOnly) {
+      await sweepSwipeableElements(pg, cdpClient);
+    }
 
-  // Product PDPs on mobile: link taps and CDP swipes often navigate away (including
-  // to about:blank). Scroll-only still captures lazy-load and scroll-driven UI.
-  if (productPage && useTap) {
+    for (const s of readOnly ? [] : productPage
+      ? ['[data-section-type="product-details-v2"] summary', '[data-section-type="main-product"] [aria-expanded="false"]']
+      : ['[aria-expanded="false"]', '[class*="menu-toggle"]', '[class*="hamburger"]', 'summary']) {
+      const els = await pg.$$(s);
+      for (const el of els.slice(0, 5)) {
+        try {
+          if (useTap && await tapLeavesPage(el, stayUrl)) continue;
+          await el.click({ timeout: 500 });
+          await pg.waitForTimeout(200);
+        } catch { /* skip */ }
+      }
+    }
+
     const rawMutations = await pg.evaluate(() => window.__mutations ?? []);
     const waapiCalls = await pg.evaluate(() => window.__waapiCalls ?? []);
     await restoreNavigationAfterSweep(pg);
     return { rawMutations, waapiCalls, cdpAnimations };
+  } finally {
+    await unblockNav();
   }
-
-  const pointerMatchCount = await pg.evaluate((scope) => {
-    const all = document.querySelectorAll(scope ? `${scope} *` : 'body *');
-    let count = 0;
-    for (let i = 0; i < all.length && count < 40; i++) {
-      if (getComputedStyle(all[i]).cursor === 'pointer') {
-        all[i].setAttribute('data-clone-pointer-target', String(count));
-        count++;
-      }
-    }
-    return count;
-  }, productPage ? PRODUCT_INTERACTION_SCOPE : null);
-  const pointerHandles = [];
-  for (let i = 0; i < pointerMatchCount; i++) {
-    const h = await pg.$(`[data-clone-pointer-target="${i}"]`);
-    if (h) pointerHandles.push(h);
-  }
-  const interactionSelector = productPage
-    ? `${PRODUCT_INTERACTION_SCOPE} button, ${PRODUCT_INTERACTION_SCOPE} summary, ${PRODUCT_INTERACTION_SCOPE} [role="button"]`
-    : 'a, button, [role="button"]';
-  const stdHandles = await pg.$$(interactionSelector);
-  const allHandles = [...stdHandles, ...pointerHandles].slice(0, productPage ? 40 : 80);
-
-  for (const el of allHandles) {
-    try {
-      if (useTap) { await el.tap({ timeout: 500 }); } else { await el.hover({ timeout: 500 }); }
-      await pg.waitForTimeout(80);
-    } catch { /* skip */ }
-  }
-
-  if (useTap) {
-    await sweepSwipeableElements(pg, cdpClient);
-  }
-
-  for (const s of productPage
-    ? ['[data-section-type="product-details-v2"] summary', '[data-section-type="main-product"] [aria-expanded="false"]']
-    : ['[aria-expanded="false"]', '[class*="menu-toggle"]', '[class*="hamburger"]', 'summary']) {
-    const els = await pg.$$(s);
-    for (const el of els.slice(0, 5)) {
-      try { await el.click({ timeout: 500 }); await pg.waitForTimeout(200); } catch { /* skip */ }
-    }
-  }
-
-  const rawMutations = await pg.evaluate(() => window.__mutations ?? []);
-  const waapiCalls = await pg.evaluate(() => window.__waapiCalls ?? []);
-  await restoreNavigationAfterSweep(pg);
-  return { rawMutations, waapiCalls, cdpAnimations };
 }
 
 async function collectDomAssetRefs(page, baseUrl) {
@@ -511,6 +667,10 @@ async function collectDomAssetRefs(page, baseUrl) {
       if (m) add(m[1], sel(el), 'inline-style');
     });
 
+    document.querySelectorAll('object[data], embed[src]').forEach((el) => {
+      add(el.data || el.src, sel(el), 'object');
+    });
+
     document.querySelectorAll('link[rel*="icon"][href], link[rel="preload"][as="image"][href]').forEach((el) => {
       add(el.href, 'link[rel=' + el.rel + ']', 'link');
     });
@@ -519,30 +679,50 @@ async function collectDomAssetRefs(page, baseUrl) {
   }, baseUrl);
 }
 
-async function extractSectionSnapshots(page, outDir) {
+async function extractSectionSnapshots(page, outDir, extraction = {}) {
   await fs.mkdir(`${outDir}/sections`, { recursive: true });
-  const sections = await page.evaluate(() => {
+  const selector = extraction.sectionRootSelector || '[id^="shopify-section"]';
+  const typeAttr = extraction.sectionTypeAttribute || 'data-section-type';
+  const minLen = extraction.hydrationMinHtmlLength || 80;
+  const sections = await page.evaluate(({ selector, typeAttr, minLen }) => {
     const out = [];
     const seen = new Set();
-    for (const el of document.querySelectorAll('[id^="shopify-section"]')) {
-      if (seen.has(el.id)) continue;
-      seen.add(el.id);
-      const typeEl = el.querySelector('[data-section-type]') || el;
+    let els = [...document.querySelectorAll(selector)];
+    if (!els.length) {
+      els = [...document.querySelectorAll('section, header, footer')];
+    }
+    if (!els.length) {
+      const main = document.querySelector('main');
+      els = main ? [...main.children] : [...document.body.children];
+    }
+    els.forEach((el, i) => {
+      const key = el.id || `${el.tagName}-${i}-${el.className}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      const typeEl = (typeAttr && el.querySelector(`[${typeAttr}]`)) || el;
       const inner = el.innerHTML.replace(/<!--[\s\S]*?-->/g, '').trim();
+      const heading = el.querySelector('h1, h2, h3');
+      const sectionType =
+        (typeAttr && typeEl.getAttribute?.(typeAttr)) ||
+        el.getAttribute('data-section') ||
+        heading?.textContent?.trim()?.slice(0, 48) ||
+        el.id ||
+        el.tagName.toLowerCase();
+      el.setAttribute('data-extract-id', String(out.length));
       out.push({
-        id: el.id,
-        sectionType: typeEl.getAttribute('data-section-type'),
-        sectionId: typeEl.getAttribute('data-section-id'),
-        template: typeEl.getAttribute('data-section-template-name'),
+        id: el.id || `section-${i}`,
+        sectionType,
+        sectionId: typeEl.getAttribute?.('data-section-id') || el.id || null,
+        template: typeEl.getAttribute?.('data-section-template-name') || null,
         group: [...el.classList].find((c) => c.includes('group')) || null,
         order: out.length,
         htmlLength: inner.length,
-        hydrated: inner.length >= 80,
+        hydrated: inner.length >= minLen,
         outerHTML: el.outerHTML,
       });
-    }
+    });
     return out;
-  });
+  }, { selector, typeAttr, minLen });
 
   const slugCounts = new Map();
   const index = [];
@@ -589,9 +769,10 @@ async function downloadThemeAssets(page, targetUrl, outDir) {
     try {
       sameOrigin = new URL(resolved).origin === origin;
     } catch { /* skip */ }
-    if (!sameOrigin) continue;
-    // Skip Shopify platform bundles — focus on theme /assets/ files useful for clone behavior.
-    if (!/\/assets\/|\/t\/\d+\/assets\//i.test(resolved)) continue;
+    const isThemeAsset = /\/assets\/|\/t\/\d+\/assets\//i.test(resolved);
+    const isMotionLib = MOTION_SCRIPT_RE.test(resolved);
+    if (!sameOrigin && !isMotionLib) continue;
+    if (sameOrigin && !isThemeAsset && !isMotionLib) continue;
 
     const basename = path.basename(new URL(resolved).pathname) || 'asset';
     const localPath = `scripts/${basename}`;
@@ -652,8 +833,16 @@ async function downloadAssets(page, assetUrlMap, outDir) {
       }
 
       const hash = crypto.createHash('md5').update(buf).digest('hex').slice(0, 6);
-      const subfolder = ext === '.svg' || ext === '.ico' ? 'icons' : ['.mp4', '.webm', '.mov'].includes(ext) ? 'video' : ext.match(/woff|ttf|otf|eot/) ? 'fonts' : 'images';
-      const namePrefix = subfolder === 'icons' ? 'icon' : subfolder === 'video' ? 'video' : subfolder === 'fonts' ? 'font' : 'img';
+      const subfolder = ext === '.svg' || ext === '.ico' ? 'icons'
+        : ['.mp4', '.webm', '.mov'].includes(ext) ? 'video'
+        : ext.match(/woff|ttf|otf|eot/) ? 'fonts'
+        : ext === '.riv' || ext === '.wasm' ? 'rive'
+        : 'images';
+      const namePrefix = subfolder === 'icons' ? 'icon'
+        : subfolder === 'video' ? 'video'
+        : subfolder === 'fonts' ? 'font'
+        : subfolder === 'rive' ? 'rive'
+        : 'img';
       const cleanName = `${namePrefix}-${counter++}-${hash}${ext}`;
       await fs.writeFile(`${outDir}/assets/${subfolder}/${cleanName}`, buf);
       manifest.push({
@@ -672,27 +861,38 @@ async function downloadAssets(page, assetUrlMap, outDir) {
 }
 
 export async function extractPage(targetUrl, outDir = './extracted') {
-  const isProductPage = /\/products\/[^/]+/.test(new URL(targetUrl).pathname);
+  const config = loadSiteConfig();
+  const extraction = config.extraction || {};
+  const productPattern = extraction.productPagePathPattern
+    ? new RegExp(extraction.productPagePathPattern)
+    : /\/products\/[^/]+/;
+  const isProductPage = productPattern.test(new URL(targetUrl).pathname);
   await fs.mkdir(`${outDir}/assets/images`, { recursive: true });
   await fs.mkdir(`${outDir}/assets/fonts`, { recursive: true });
   await fs.mkdir(`${outDir}/assets/icons`, { recursive: true });
   await fs.mkdir(`${outDir}/assets/video`, { recursive: true });
+  await fs.mkdir(`${outDir}/assets/rive`, { recursive: true });
   await fs.mkdir(`${outDir}/videos`, { recursive: true });
   await fs.mkdir(`${outDir}/sections`, { recursive: true });
   await fs.mkdir(`${outDir}/scripts`, { recursive: true });
 
   const networkAssetUrls = new Set();
 
+  const authCookies = await loadAuthCookies();
+  const readOnly = !!authCookies;
+  READ_ONLY = readOnly;
+
   const browser = await launchBrowser();
   try {
     const desktopContext = await browser.newContext({ recordVideo: { dir: `${outDir}/videos` } });
+    if (readOnly) await applyAuth(desktopContext, authCookies);
     const page = await desktopContext.newPage();
     const client = await desktopContext.newCDPSession(page);
 
     page.on('response', (response) => {
       const url = response.url();
       const ct = response.headers()['content-type'] || '';
-      if (shouldCollectAsset(url) || /image\/|font\/|video\//i.test(ct)) {
+      if (shouldCollectAsset(url) || /image\/|font\/|video\//i.test(ct) || /\.riv(\?|$)/i.test(url) || /rive/i.test(ct)) {
         networkAssetUrls.add(url);
       }
     });
@@ -700,13 +900,13 @@ export async function extractPage(targetUrl, outDir = './extracted') {
     await page.goto(targetUrl, PAGE_GOTO_OPTIONS);
     await assertExpectedPage(page, targetUrl, 'after desktop load');
     await guardPage(page, targetUrl, 'closePopups afterLoad', () => closePopups(page, { afterLoad: true }));
-    await guardPage(page, targetUrl, 'waitForHydration', () => waitForHydration(page));
+    await guardPage(page, targetUrl, 'waitForHydration', () => waitForHydration(page, extraction));
     await guardPage(page, targetUrl, 'scrollToLazyLoad', () => scrollToLazyLoad(page));
     await guardPage(page, targetUrl, 'closePopups', () => closePopups(page));
     await guardPage(page, targetUrl, 'revealHiddenUi', () => revealHiddenUi(page, { mobile: false, skipNavHover: isProductPage }));
-    await guardPage(page, targetUrl, 'waitForHydration post-reveal', () => waitForHydration(page));
+    await guardPage(page, targetUrl, 'waitForHydration post-reveal', () => waitForHydration(page, extraction));
 
-    const sectionsIndex = await extractSectionSnapshots(page, outDir);
+    const sectionsIndex = await extractSectionSnapshots(page, outDir, extraction);
     await assertExpectedPage(page, targetUrl, 'after extractSectionSnapshots');
     await fs.writeFile(`${outDir}/page.html`, await page.content());
 
@@ -715,7 +915,9 @@ export async function extractPage(targetUrl, outDir = './extracted') {
 
     const cssChunks = await page.evaluate(() => {
       const chunks = [];
-      for (const sheet of document.styleSheets) {
+      const sheets = [...document.styleSheets];
+      if (document.adoptedStyleSheets) sheets.push(...document.adoptedStyleSheets);
+      for (const sheet of sheets) {
         try {
           chunks.push({
             base: sheet.href || window.location.href,
@@ -743,22 +945,15 @@ export async function extractPage(targetUrl, outDir = './extracted') {
 
     const cssVariables = extractCssVariables(allCss);
     await fs.writeFile(`${outDir}/css-variables.json`, JSON.stringify(cssVariables, null, 2));
+    const computedVars = await captureComputedVariables(page, outDir);
 
     const scriptsManifest = await downloadThemeAssets(page, targetUrl, outDir);
 
-    const libraries = await page.evaluate(() => {
-      const found = [];
-      if (window.gsap) found.push({ lib: 'GSAP', version: window.gsap.version || 'unknown' });
-      if (window.ScrollTrigger) found.push({ lib: 'GSAP ScrollTrigger' });
-      if (window.Swiper) found.push({ lib: 'Swiper', version: window.Swiper?.version || 'unknown' });
-      if (window.Motion) found.push({ lib: 'Motion (motion.dev)' });
-      if (document.querySelector('[data-aos]')) found.push({ lib: 'AOS (data-aos attributes present)' });
-      if (document.querySelector('.wow')) found.push({ lib: 'WOW.js (.wow class present)' });
-      const scriptSrcs = [...document.scripts].map((s) => s.src).filter(Boolean);
-      const hints = scriptSrcs.filter((s) => /gsap|framer|motion|aos\.js|scrollmagic|lottie|swiper/i.test(s));
-      return { found, scriptHints: hints };
-    });
-    await fs.writeFile(`${outDir}/libraries.json`, JSON.stringify(libraries, null, 2));
+    const motion = await captureMotion(page, outDir, networkAssetUrls);
+    await fs.writeFile(`${outDir}/libraries.json`, JSON.stringify({
+      found: motion.libraries,
+      scriptHints: motion.scriptHints,
+    }, null, 2));
 
     const scriptSrcsForMaps = await page.evaluate(() => [...document.scripts].map((s) => s.src).filter(Boolean));
     const sourcemapHits = [];
@@ -791,6 +986,9 @@ export async function extractPage(targetUrl, outDir = './extracted') {
     const domRefs = await collectDomAssetRefs(page, targetUrl);
     for (const { url, selector, source } of domRefs) addAssetRef(url, selector, source);
 
+    const bgRefs = await collectComputedBackgroundUrls(page);
+    for (const { url, selector } of bgRefs) addAssetRef(url, selector, 'computed-background');
+
     for (const { base, css } of allChunks) {
       for (const url of extractCssAssetUrls(css, base)) addAssetRef(url, null, `css:${base}`);
     }
@@ -814,8 +1012,26 @@ export async function extractPage(targetUrl, outDir = './extracted') {
     });
     await fs.writeFile(`${outDir}/computed-tokens.json`, JSON.stringify(tokens, null, 2));
 
+    const typography = await captureTypography(page, outDir);
+    const palette = await capturePalette(page, outDir);
+    await captureSectionStyles(page, outDir, sectionsIndex);
+    await captureInlineSvgs(page, outDir).catch(() => []);
+    await captureCanvases(page, outDir).catch(() => []);
+    await captureSectionScreenshots(page, outDir, 'desktop', sectionsIndex).catch((err) => {
+      console.warn('desktop section screenshots failed:', err.message);
+    });
+    await captureChromeBehavior(page, outDir, 'desktop').catch((err) => {
+      console.warn('desktop chrome-behavior failed:', err.message);
+    });
+
     await assertExpectedPage(page, targetUrl, 'before desktop interaction sweep');
-    const desktopRaw = await sweepInteractions(page, client, false, { productPage: isProductPage });
+    const desktopRaw = await withTimeout(
+      sweepInteractions(page, client, false, { productPage: isProductPage, stayUrl: targetUrl, readOnly }),
+      SWEEP_TIMEOUT_MS, 'desktop interaction sweep',
+    ).catch((err) => {
+      console.warn(err.message);
+      return { rawMutations: [], waapiCalls: [], cdpAnimations: [] };
+    });
     await assertExpectedPage(page, targetUrl, 'after desktop interaction sweep');
     await fs.writeFile(`${outDir}/interactions-desktop.json`, JSON.stringify({
       summarizedMutations: summarize(desktopRaw.rawMutations),
@@ -827,18 +1043,46 @@ export async function extractPage(targetUrl, outDir = './extracted') {
     await desktopContext.close();
 
     const mobileContext = await browser.newContext({ ...devices['iPhone 13'] });
+    if (readOnly) await applyAuth(mobileContext, authCookies);
     const mobilePage = await mobileContext.newPage();
     const mobileClient = await mobileContext.newCDPSession(mobilePage);
     await mobilePage.goto(targetUrl, PAGE_GOTO_OPTIONS);
     await assertExpectedPage(mobilePage, targetUrl, 'after mobile load');
     await guardPage(mobilePage, targetUrl, 'mobile closePopups afterLoad', () => closePopups(mobilePage, { afterLoad: true }));
-    await guardPage(mobilePage, targetUrl, 'mobile waitForHydration', () => waitForHydration(mobilePage));
+    await guardPage(mobilePage, targetUrl, 'mobile waitForHydration', () => waitForHydration(mobilePage, extraction));
     await guardPage(mobilePage, targetUrl, 'mobile scrollToLazyLoad', () => scrollToLazyLoad(mobilePage));
     await guardPage(mobilePage, targetUrl, 'mobile revealHiddenUi', () => revealHiddenUi(mobilePage, { mobile: true, skipNavHover: isProductPage }));
 
-    await assertExpectedPage(mobilePage, targetUrl, 'before mobile interaction sweep');
-    const mobileRaw = await sweepInteractions(mobilePage, mobileClient, true, { productPage: isProductPage });
-    await assertExpectedPage(mobilePage, targetUrl, 'after mobile interaction sweep');
+    await tagExtractSections(mobilePage, extraction);
+    await guardPage(mobilePage, targetUrl, 'mobile closePopups before shots', () => closePopups(mobilePage));
+    await captureSectionScreenshots(mobilePage, outDir, 'mobile', sectionsIndex).catch((err) => {
+      console.warn('mobile section screenshots failed:', err.message);
+    });
+    await captureChromeBehavior(mobilePage, outDir, 'mobile').catch((err) => {
+      console.warn('mobile chrome-behavior failed:', err.message);
+    });
+
+    await fs.writeFile(`${outDir}/sections-index.json`, JSON.stringify(sectionsIndex, null, 2));
+
+    let mobileRaw = { rawMutations: [], waapiCalls: [], cdpAnimations: [] };
+    try {
+      await assertExpectedPage(mobilePage, targetUrl, 'before mobile interaction sweep');
+      mobileRaw = await withTimeout(
+        sweepInteractions(mobilePage, mobileClient, true, { productPage: isProductPage, stayUrl: targetUrl, readOnly }),
+        SWEEP_TIMEOUT_MS, 'mobile interaction sweep',
+      );
+      await assertExpectedPage(mobilePage, targetUrl, 'after mobile interaction sweep');
+    } catch (err) {
+      console.warn('mobile interaction sweep drifted; falling back to scroll-only:', err.message);
+      try {
+        mobileRaw = await withTimeout(
+          sweepInteractions(mobilePage, mobileClient, true, { productPage: true, stayUrl: targetUrl, readOnly }),
+          SWEEP_TIMEOUT_MS, 'mobile scroll-only sweep',
+        );
+      } catch (inner) {
+        console.warn('mobile scroll-only sweep also failed:', inner.message);
+      }
+    }
     await fs.writeFile(`${outDir}/interactions-mobile.json`, JSON.stringify({
       summarizedMutations: summarize(mobileRaw.rawMutations),
       waapiCalls: mobileRaw.waapiCalls,
@@ -847,6 +1091,16 @@ export async function extractPage(targetUrl, outDir = './extracted') {
     }, null, 2));
 
     await mobileContext.close();
+
+    await writeInspoIndex({
+      outDir,
+      pageMeta,
+      sectionsIndex,
+      typography,
+      palette,
+      motion,
+      computedVarCount: computedVars?.count || 0,
+    });
 
     const emptySections = sectionsIndex.filter((s) => !s.hydrated).map((s) => s.sectionType || s.id);
     if (emptySections.length) {
@@ -873,7 +1127,8 @@ if (fileURLToPath(import.meta.url) === path.resolve(process.argv[1])) {
   console.log(
     `Done. ${result.assetCount} assets, ${result.scriptCount} theme scripts, ` +
     `${result.hydratedSectionCount}/${result.sectionCount} hydrated sections, ` +
-    `${result.sourcemapCount} sourcemap(s). Desktop + mobile interaction sweeps saved.`
+    `${result.sourcemapCount} sourcemap(s). Desktop + mobile interaction sweeps saved. ` +
+    `Inspiration index: ${outDirArg || './extracted'}/inspo-index.md`
   );
   if (result.emptySections?.length) {
     console.warn(`Still-empty sections: ${result.emptySections.join(', ')}`);

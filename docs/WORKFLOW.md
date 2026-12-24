@@ -19,16 +19,25 @@ node scraper/tools/extract-pages.mjs https://example.com/ https://example.com/ab
 
 | File | Use in Phase 3/4 |
 |------|------------------|
+| `inspo-index.md` | **Read first** when adapting a live site (not cloning). Maps sections → screenshots + style files. |
 | `sections/*.html` | DOM structure reference |
-| `sections-index.json` | Section inventory + hydration status |
-| `styles.css` | Breakpoint rules, utility classes |
-| `css-variables.json` | `:root` design tokens |
-| `computed-tokens.json` | Exact computed colors/fonts/spacing |
+| `sections/*.styles.json` | Computed type, color, padding, card size for that section |
+| `sections-index.json` | Section inventory + hydration status + screenshot paths |
+| `styles.css` | Breakpoint rules, utility classes (often huge — prefer `.styles.json`) |
+| `css-variables.json` | `:root` design tokens as authored |
+| `css-variables-computed.json` | **Resolved** tokens (use this for Webflow) |
+| `typography.json` | Type scale grouped by family/size/weight |
+| `palette.json` | Unique computed colors |
+| `motion.json` | GSAP / Rive / Lenis / canvas / ScrollTriggers |
+| `chrome-behavior-desktop.json` | Header at top vs scrolled (hide-on-scroll) |
+| `chrome-behavior-mobile.json` | Same + hamburger overlay |
+| `screenshots/` | Per-section desktop/mobile + canvas frames |
+| `computed-tokens.json` | Legacy element dump (prefer typography.json) |
 | `asset-manifest.json` | Which assets to copy into `/clone/assets/` |
 | `interactions-desktop.json` | Hover/scroll-driven UI |
 | `interactions-mobile.json` | Tap/swipe-driven UI |
-| `libraries.json` | GSAP, Swiper, Motion detection |
-| `scripts/*.js` | Theme bundles for behavior archaeology |
+| `libraries.json` | GSAP, Swiper, Motion, Rive, Lenis detection |
+| `scripts/*.js` | Theme + CDN motion bundles |
 | `page-metadata.json` | Title, canonical, section counts |
 
 **Timing:** ~60–120 seconds per page (two viewport passes).

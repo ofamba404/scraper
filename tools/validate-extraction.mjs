@@ -33,11 +33,21 @@ async function validateDir(dir) {
   const mobile = await readJson(path.join(dir, 'interactions-mobile.json'));
   const manifest = await readJson(path.join(dir, 'asset-manifest.json'));
   const meta = await readJson(path.join(dir, 'page-metadata.json'));
+  const inspo = await readJson(path.join(dir, 'inspo-index.json'));
+  const typography = await readJson(path.join(dir, 'typography.json'));
+  const computedVars = await readJson(path.join(dir, 'css-variables-computed.json'));
+  const motion = await readJson(path.join(dir, 'motion.json'));
 
   if (!sections) issues.push('Missing sections-index.json');
   if (!desktop) issues.push('Missing interactions-desktop.json');
   if (!mobile) warnings.push('Missing interactions-mobile.json — mobile behavior will be guesswork');
   if (!manifest) issues.push('Missing asset-manifest.json');
+  if (!inspo) warnings.push('Missing inspo-index.json — agents will guess and may ask for DevTools CSS pastes');
+  if (!typography) warnings.push('Missing typography.json — type scale will be guesswork');
+  if (!computedVars) warnings.push('Missing css-variables-computed.json — Webflow/CSS-module tokens will not be resolved');
+  if (motion && !(motion.libraries || []).length) {
+    warnings.push('motion.json detected no animation libraries — confirm the page is static or re-extract');
+  }
 
   const empty = (sections ?? []).filter((s) => s.hydrated === false);
   if (empty.length) {
@@ -73,6 +83,8 @@ async function validateDir(dir) {
       assets: (manifest ?? []).filter((a) => a.localPath && !a.error).length,
       desktopMutations: desktop?.rawMutationCount ?? 0,
       mobileMutations: mobile?.rawMutationCount ?? 0,
+      typeStyles: typography?.scale?.length ?? 0,
+      motionLibs: motion?.libraries?.length ?? 0,
     },
   };
 }

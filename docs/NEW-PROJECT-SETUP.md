@@ -6,7 +6,7 @@ Step-by-step to bootstrap a clone repo from this toolkit.
 
 ```text
 my-site-clone/
-  scraper/          ← copy entire folder from this repo
+  scraper/          ← copy this skill (exclude node_modules, SKILL.md)
   extracted/        ← empty (gitignored)
   specs/            ← empty
   clone/            ← empty (you build here)
