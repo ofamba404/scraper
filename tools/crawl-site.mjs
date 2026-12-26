@@ -4,11 +4,11 @@
 //
 // Discovers same-origin pages (sitemap indexes, robots.txt, hydrated link crawl)
 // and runs extractPage() on each one into ./extracted/pages/<slug>/.
-import { chromium } from 'playwright';
+import { launchBrowser, createStealthContext } from '../lib/playwright-browser.mjs';
+import { closePopups } from '../lib/page-prep.mjs';
+import { GL_ARGS } from '../lib/viewports.mjs';
 import { extractPage } from './extract-page.mjs';
-// Run from project root: node scraper/tools/crawl-site.mjs <url>
 import fs from 'fs/promises';
-import path from 'path';
 
 const argv = process.argv.slice(2);
 const skipExisting = argv.includes('--skip-existing');
@@ -23,7 +23,7 @@ const maxPages = parseInt(maxPagesArg || '15', 10);
 
 const SKIP_PATH_RE =
   /\/(cart|checkout|account|challenge|password|admin|apps\/|policies\/|cdn\/|api\/)/i;
-const SKIP_EXT_RE = /\.(pdf|zip|jpg|jpeg|png|gif|svg|webp|woff2?|ttf|mp4|webm|xml|json)$/i;
+const SKIP_EXT_RE = /\.(pdf|zip|jpg|jpeg|png|gif|svg|webp|woff2?|ttf|mp4|webm|xml|json|glb|gltf|riv)$/i;
 
 function slugify(url) {
   const u = new URL(url);
@@ -37,7 +37,6 @@ function normalizeUrl(raw, origin) {
     const u = new URL(raw, origin);
     if (u.origin !== origin) return null;
     u.hash = '';
-    // Drop common tracking params
     for (const key of [...u.searchParams.keys()]) {
       if (/^utm_|^fbclid$|^gclid$/i.test(key)) u.searchParams.delete(key);
     }
@@ -104,22 +103,13 @@ async function discoverFromRobots(origin) {
 
 async function discoverFromHydratedLinks(startUrl) {
   const origin = new URL(startUrl).origin;
-  const browser = await chromium.launch();
+  const browser = await launchBrowser({ args: GL_ARGS });
   try {
-    const page = await browser.newPage();
-    await page.goto(startUrl, { waitUntil: 'networkidle', timeout: 90000 });
-
-    // Dismiss geofencing / cookie modals so nav links are reachable
-    await page.evaluate(() => {
-      const geoModal = document.querySelector('[data-testid="geofencing-modal"], [data-section-type="geofencing"]');
-      if (geoModal) {
-        for (const btn of geoModal.querySelectorAll('button')) {
-          const txt = (btn.textContent || '').trim().toLowerCase();
-          if (txt === 'confirm' || txt === 'continue') btn.click();
-        }
-      }
-    });
-    await page.waitForTimeout(1500);
+    const ctx = await createStealthContext(browser, { viewport: { width: 1440, height: 900 } });
+    const page = await ctx.newPage();
+    await page.goto(startUrl, { waitUntil: 'domcontentloaded', timeout: 90000 });
+    await closePopups(page, { afterLoad: true });
+    await page.waitForTimeout(1200);
 
     const links = await page.evaluate((origin) => {
       const urls = new Set();
@@ -132,6 +122,7 @@ async function discoverFromHydratedLinks(startUrl) {
       return [...urls];
     }, origin);
 
+    await ctx.close();
     return links.map((u) => normalizeUrl(u, origin)).filter((u) => u && shouldCrawl(u));
   } finally {
     await browser.close().catch(() => {});
@@ -171,11 +162,9 @@ async function discoverUrls(startUrl) {
     links.forEach((u) => found.add(u));
   }
 
-  const sorted = [...found]
+  return [...found]
     .filter(Boolean)
     .sort((a, b) => scoreUrl(a) - scoreUrl(b) || a.localeCompare(b));
-
-  return sorted;
 }
 
 async function loadExistingIndex(indexPath) {
@@ -201,7 +190,6 @@ urls = urls.slice(0, maxPages);
 
 console.log(`Found ${discovered.length} crawlable URL(s) on ${new URL(homepageUrl).origin}`);
 console.log(`Processing ${urls.length} (cap: ${maxPages}${skipExisting ? ', skipping existing' : ''}).`);
-console.log('Each page takes ~60–120s (desktop + mobile passes). Let it run.\n');
 
 const index = skipExisting ? [...existingIndex] : [];
 
@@ -226,7 +214,10 @@ for (const url of urls) {
     if (result.emptySections?.length) {
       console.warn(`  ⚠ ${result.emptySections.length} empty section(s): ${result.emptySections.join(', ')}`);
     }
-    console.log(`  ✓ ${result.assetCount} assets, ${result.hydratedSectionCount}/${result.sectionCount} sections hydrated\n`);
+    console.log(
+      `  ✓ ${result.assetCount} assets (${result.threeDCount} 3D, ${result.shaderCount} shaders), ` +
+      `${result.hydratedSectionCount}/${result.sectionCount} sections hydrated\n`
+    );
   } catch (e) {
     console.warn(`  ✗ Failed: ${e.message}\n`);
     const entry = { url, slug, error: e.message, extractedAt: new Date().toISOString() };

@@ -37,6 +37,8 @@ async function validateDir(dir) {
   const typography = await readJson(path.join(dir, 'typography.json'));
   const computedVars = await readJson(path.join(dir, 'css-variables-computed.json'));
   const motion = await readJson(path.join(dir, 'motion.json'));
+  const motionCode = await readJson(path.join(dir, 'motion-code.json'));
+  const shaders = await readJson(path.join(dir, 'shaders', 'shaders-index.json'));
 
   if (!sections) issues.push('Missing sections-index.json');
   if (!desktop) issues.push('Missing interactions-desktop.json');
@@ -46,7 +48,7 @@ async function validateDir(dir) {
   if (!typography) warnings.push('Missing typography.json — type scale will be guesswork');
   if (!computedVars) warnings.push('Missing css-variables-computed.json — Webflow/CSS-module tokens will not be resolved');
   if (motion && !(motion.libraries || []).length) {
-    warnings.push('motion.json detected no animation libraries — confirm the page is static or re-extract');
+    warnings.push('motion.json detected no animation/3D libraries — confirm the page is static or re-extract');
   }
 
   const empty = (sections ?? []).filter((s) => s.hydrated === false);
@@ -72,6 +74,10 @@ async function validateDir(dir) {
     warnings.push('Mobile interaction sweep recorded 0 mutations');
   }
 
+  const okAssets = (manifest ?? []).filter((a) => a.localPath && !a.error);
+  const threeDAssets = okAssets.filter((a) => a.localPath.startsWith('assets/3d/')).length;
+  const lottieAssets = okAssets.filter((a) => a.localPath.startsWith('assets/lottie/')).length;
+
   return {
     dir,
     url: meta?.url ?? path.basename(dir),
@@ -80,7 +86,11 @@ async function validateDir(dir) {
     stats: {
       sections: sections?.length ?? 0,
       hydrated: sections?.filter((s) => s.hydrated).length ?? 0,
-      assets: (manifest ?? []).filter((a) => a.localPath && !a.error).length,
+      assets: okAssets.length,
+      threeDAssets,
+      lottieAssets,
+      shaders: (shaders?.shaderCount ?? 0) + (motionCode?.inlineShaderCount ?? 0),
+      bundledSnippets: motionCode?.snippetCount ?? 0,
       desktopMutations: desktop?.rawMutationCount ?? 0,
       mobileMutations: mobile?.rawMutationCount ?? 0,
       typeStyles: typography?.scale?.length ?? 0,
@@ -118,7 +128,8 @@ for (const dir of dirs) {
   const result = await validateDir(dir);
   console.log(`\n=== ${result.url} ===`);
   console.log(`  sections: ${result.stats.hydrated}/${result.stats.sections} hydrated`);
-  console.log(`  assets: ${result.stats.assets}`);
+  console.log(`  assets: ${result.stats.assets} (3D: ${result.stats.threeDAssets}, Lottie: ${result.stats.lottieAssets})`);
+  console.log(`  motion & 3D: ${result.stats.motionLibs} lib(s), ${result.stats.bundledSnippets} bundled snippet(s), ${result.stats.shaders} shader(s)`);
   console.log(`  mutations: desktop ${result.stats.desktopMutations}, mobile ${result.stats.mobileMutations}`);
 
   for (const issue of result.issues) {
