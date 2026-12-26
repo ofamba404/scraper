@@ -2,19 +2,24 @@
   "name": "site-clone-scraper",
   "private": true,
   "type": "module",
-  "description": "Website-agnostic scrape-to-clone toolkit",
+  "description": "Self-standing website & Awwwards dissection toolkit (3D, shaders, bundled motion, sourcemaps, visual diff)",
   "scripts": {
+    "scrape": "node tools/scrape.mjs",
     "extract:page": "node tools/extract-page.mjs",
     "extract:crawl": "node tools/crawl-site.mjs",
     "extract:pages": "node tools/extract-pages.mjs",
     "extract:validate": "node tools/validate-extraction.mjs",
+    "fetch:structure": "node tools/fetch-structure.mjs",
     "spec:draft": "node tools/generate-spec-draft.mjs",
     "verify:visual": "npx playwright test tools/verify.spec.js",
     "port:css": "node tools/port-css.mjs",
     "port:gate": "node tools/port-gate.mjs",
     "motion:capture": "node tools/capture-motion.mjs",
     "port:brief": "node tools/port-brief.mjs",
-    "compare": "node tools/compare.mjs"
+    "compare": "node tools/compare.mjs",
+    "test": "node --test test/scraper.test.mjs",
+    "test:e2e": "node --test test/e2e.test.mjs",
+    "test:all": "node --test test/*.test.mjs"
   },
   "devDependencies": {
     "@playwright/test": "^1.61.1",
