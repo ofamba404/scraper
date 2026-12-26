@@ -2,11 +2,28 @@
 // Standalone:  node extract-page.mjs <url> [outDir]
 // Or import { extractPage } from './extract-page.mjs' and call it per URL.
 import { devices } from 'playwright';
-import { launchBrowser } from '../lib/playwright-browser.mjs';
+import { launchBrowser, createStealthContext } from '../lib/playwright-browser.mjs';
 import { loadSiteConfig } from '../lib/load-site-config.mjs';
+import { closePopups, scrollToLazyLoad, waitForPreloaderGone } from '../lib/page-prep.mjs';
+import { GL_ARGS } from '../lib/viewports.mjs';
+import { runPool, withRetry } from '../lib/async-pool.mjs';
+import {
+  unwrapProxyUrl,
+  shouldCollectAsset,
+  sniffAssetExt,
+  classifySubfolder,
+  namePrefixForSubfolder,
+  isLottieJson,
+  isGltfJson,
+} from '../lib/asset-utils.mjs';
+import { WEBGL_INTERCEPTOR_INIT_SCRIPT, saveCapturedShaders } from '../lib/webgl-interceptor.mjs';
+import { shouldDownloadBundle, analyzeBundles, writeBundleAnalysis } from '../lib/bundle-analyzer.mjs';
+import { unpackSourcemap } from '../lib/sourcemap-unpacker.mjs';
 import {
   captureCanvases,
   captureChromeBehavior,
+  captureStackingMap,
+  captureTransitions,
   captureComputedVariables,
   captureInlineSvgs,
   captureMotion,
@@ -23,26 +40,19 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import crypto from 'crypto';
 
-// Hosts that look like assets in the DOM but are tracking pixels / beacons.
-const SKIP_ASSET_HOST_RE =
-  /ojrq\.net|facebook\.com|doubleclick|googletagmanager|google-analytics|analytics\.|pixel\.|hotjar|attn\.tv|impactcdn|tiktok|pinterest|pinimg/i;
-
-const ASSET_EXT_RE = /\.(jpe?g|png|gif|webp|avif|svg|ico|woff2?|ttf|otf|eot|mp4|webm|mov|riv|wasm)(\?|$)/i;
-
-const MOTION_SCRIPT_RE = /gsap|scrolltrigger|splittext|drawsvg|lenis|rive|lottie|swiper|framer-motion|motion\.dev/i;
-
-// Collection/product pages rarely reach networkidle (analytics, lazy images).
-// domcontentloaded + hydration/scroll passes is enough; Squarespace/etc often never fire `load`.
+// Collection/product/Awwwards pages rarely reach networkidle (analytics, lazy images, WebGL loops).
 const PAGE_GOTO_OPTIONS = { waitUntil: 'domcontentloaded', timeout: 120000 };
-
 const SWEEP_TIMEOUT_MS = 120000;
+const DOWNLOAD_CONCURRENCY = 6;
 
 function withTimeout(promise, ms, label) {
   let timer;
   promise.catch(() => {});
   return Promise.race([
     promise,
-    new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms); }),
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+    }),
   ]).finally(() => clearTimeout(timer));
 }
 
@@ -78,51 +88,15 @@ async function applyAuth(context, cookies) {
   });
 }
 
-function unwrapProxyUrl(rawUrl, baseUrl) {
-  const u = new URL(rawUrl, baseUrl);
-  if (u.pathname.includes('/_next/image') && u.searchParams.has('url')) {
-    const inner = decodeURIComponent(u.searchParams.get('url'));
-    return inner.startsWith('http') ? inner : new URL(inner, baseUrl).href;
-  }
-  // Shopify / CDN image proxies — keep the resolved CDN URL as-is.
-  return u.href;
-}
-
-function shouldCollectAsset(url) {
-  try {
-    const u = new URL(url);
-    if (SKIP_ASSET_HOST_RE.test(u.hostname)) return false;
-    if (ASSET_EXT_RE.test(u.pathname)) return true;
-    // Shopify theme assets and shop files often omit extensions in path checks
-    if (/\/cdn\/shop\/(files|products|t\/)/i.test(u.pathname)) return true;
-    if (/\.riv(\?|$)/i.test(u.href) || /\/cdn\.rive\.app\//i.test(u.href)) return true;
-    return false;
-  } catch {
-    return false;
-  }
-}
-
-function sniffAssetExt(buf, urlExt) {
-  if (!buf?.length) return null;
-  // Reject HTML error pages saved as fonts/images.
-  const head = buf.slice(0, 32).toString('utf8').toLowerCase();
-  if (head.includes('<!doctype') || head.includes('<html') || head.startsWith('<!--')) return null;
-  if (buf.length >= 4 && buf[0] === 0x77 && buf[1] === 0x4f && buf[2] === 0x46) return '.woff2';
-  if (buf[0] === 0xff && buf[1] === 0xd8) return '.jpg';
-  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return '.png';
-  if (buf.length >= 12 && buf.slice(0, 4).toString() === 'RIFF' && buf.slice(8, 12).toString() === 'WEBP') return '.webp';
-  if (buf.slice(0, 5).toString() === '<?xml' || buf.slice(0, 4).toString().trimStart().startsWith('<svg')) return '.svg';
-  if (urlExt && urlExt !== '.bin') return urlExt;
-  return null;
-}
-
 function summarize(mutations, gapMs = 100) {
   const list = Array.isArray(mutations) ? mutations : [];
   const out = [];
   let g = null;
   for (const m of list) {
     if (g && g.selector === m.selector && g.attr === m.attr && m.t - g.lastT < gapMs) {
-      g.endValue = m.value; g.lastT = m.t; g.frames++;
+      g.endValue = m.value;
+      g.lastT = m.t;
+      g.frames++;
     } else {
       if (g) out.push(g);
       g = { selector: m.selector, attr: m.attr, startValue: m.value, endValue: m.value, startT: m.t, lastT: m.t, frames: 1 };
@@ -130,18 +104,13 @@ function summarize(mutations, gapMs = 100) {
   }
   if (g) out.push(g);
   return out.map((x) => ({
-    selector: x.selector, attr: x.attr, from: x.startValue, to: x.endValue,
-    durationMs: Math.round(x.lastT - x.startT), likelyJsTween: x.frames > 3,
+    selector: x.selector,
+    attr: x.attr,
+    from: x.startValue,
+    to: x.endValue,
+    durationMs: Math.round(x.lastT - x.startT),
+    likelyJsTween: x.frames > 3,
   }));
-}
-
-function parseSrcset(srcset, baseUrl) {
-  if (!srcset) return [];
-  return srcset
-    .split(',')
-    .map((part) => part.trim().split(/\s+/)[0])
-    .filter(Boolean)
-    .map((u) => unwrapProxyUrl(u, baseUrl));
 }
 
 function extractCssAssetUrls(cssText, baseUrl) {
@@ -157,14 +126,65 @@ function extractCssAssetUrls(cssText, baseUrl) {
   return urls;
 }
 
+
+/**
+ * Parse @font-face declarations across all captured CSS chunks and map them
+ * against downloaded font files in `assets/fonts/`.
+ */
+export function buildFontsManifest(allChunks = [], assetManifest = [], fallbackBaseUrl = '') {
+  const byResolvedUrl = new Map();
+  for (const a of assetManifest || []) {
+    if (a?.resolvedUrl && a?.localPath && !a.error) {
+      byResolvedUrl.set(a.resolvedUrl, a);
+    }
+  }
+  const entries = [];
+  const seen = new Set();
+  for (const chunk of allChunks || []) {
+    const css = chunk?.css || '';
+    const base = chunk?.base || fallbackBaseUrl;
+    for (const m of css.matchAll(/@font-face\s*\{([^}]*)\}/gi)) {
+      const body = m[1];
+      const family = (/font-family\s*:\s*["']?([^;"']+)/i.exec(body) || [])[1]?.trim() || 'unknown';
+      const weight = (/font-weight\s*:\s*([^;]+)/i.exec(body) || [])[1]?.trim() || '400';
+      const style = (/font-style\s*:\s*([^;]+)/i.exec(body) || [])[1]?.trim() || 'normal';
+      const display = (/font-display\s*:\s*([^;]+)/i.exec(body) || [])[1]?.trim() || null;
+      for (const um of body.matchAll(/url\(["']?([^"')]+)["']?\)/gi)) {
+        const rawUrl = um[1].trim();
+        if (!rawUrl || /^data:/i.test(rawUrl)) continue;
+        let resolvedUrl;
+        try { resolvedUrl = unwrapProxyUrl(rawUrl, base); } catch { continue; }
+        const key = `${family}|${weight}|${style}|${resolvedUrl}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const downloaded = byResolvedUrl.get(resolvedUrl);
+        entries.push({
+          family,
+          weight,
+          style,
+          display,
+          resolvedUrl,
+          localPath: downloaded?.localPath || null,
+          bytes: downloaded?.bytes || null,
+        });
+      }
+    }
+  }
+  return entries;
+}
+
 function extractCssVariables(cssText) {
   const vars = {};
   if (!cssText) return vars;
-  const rootBlocks = [...cssText.matchAll(/:root[^{]*\{([^}]+)\}/g)];
-  for (const block of rootBlocks) {
+  const blocks = [...cssText.matchAll(/(?::root|html|body|\[data-theme[^\]]*\])[^{]*\{([^}]+)\}/g)];
+  for (const block of blocks) {
     for (const m of block[1].matchAll(/--([a-zA-Z0-9-_]+)\s*:\s*([^;]+);/g)) {
-      vars[`--${m[1]}`] = m[2].trim();
+      if (!(`--${m[1]}` in vars)) vars[`--${m[1]}`] = m[2].trim();
     }
+  }
+  for (const prop of cssText.matchAll(/@property\s+(--[a-zA-Z0-9-_]+)\s*\{([^}]+)\}/g)) {
+    const init = /initial-value\s*:\s*([^;]+)/.exec(prop[2])?.[1]?.trim();
+    if (init && !(prop[1] in vars)) vars[prop[1]] = init;
   }
   return vars;
 }
@@ -190,123 +210,12 @@ async function guardPage(page, targetUrl, phase, fn) {
   await assertExpectedPage(page, targetUrl, `after ${phase}`);
 }
 
-let READ_ONLY = false;
-
-async function closePopups(pg, { afterLoad = false } = {}) {
-  if (READ_ONLY) return;
-  const dismissOnce = async () => {
-    await pg.evaluate(() => {
-      const isVisible = (el) => {
-        if (!el || !el.isConnected) return false;
-        if (el.offsetParent === null && getComputedStyle(el).position !== 'fixed') return false;
-        const r = el.getBoundingClientRect();
-        return r.width > 0 && r.height > 0;
-      };
-      const tryClick = (el) => {
-        const target = el?.closest?.('button, a[role="button"], [role="button"]') || el;
-        if (!target || !isVisible(target)) return false;
-        try { target.click(); return true; } catch { return false; }
-      };
-      const modalRoot = (el) =>
-        el?.closest?.(
-          '[role="dialog"], [aria-modal="true"], [class*="modal" i], [class*="popup" i], [class*="overlay" i], [class*="dialog" i], [id*="onetrust" i], .cookie-consent, [data-testid="geofencing-modal"], [data-section-type="geofencing"]'
-        );
-
-      const geoModal = document.querySelector('[data-testid="geofencing-modal"], [data-section-type="geofencing"]');
-      if (geoModal && isVisible(geoModal)) {
-        // Confirm redirects to the site root; dismiss with the close control instead.
-        const closeBtn = geoModal.querySelector('button .sr-only')?.closest('button')
-          || geoModal.querySelector('button[aria-label*="close" i]');
-        if (closeBtn) tryClick(closeBtn);
-      }
-
-      const CLOSE_SELECTORS = [
-        '[aria-label="Close"]', '[aria-label="close"]',
-        'button[class*="close" i]',
-        '[class*="modal" i] [class*="close" i]',
-        '[class*="Modal" i] [class*="close" i]',
-        '.close-button', '.modal-close',
-        'button[data-testid*="close" i]',
-        'svg[class*="close" i]',
-      ];
-      for (const sel of CLOSE_SELECTORS) {
-        document.querySelectorAll(sel).forEach((el) => {
-          if (modalRoot(el)) tryClick(el);
-        });
-      }
-
-      const TEXT_MATCHES = ['confirm', 'accept', 'got it', 'i agree', 'continue', 'ok', 'no thanks', 'no, thanks'];
-      document.querySelectorAll('button, a[role="button"]').forEach((el) => {
-        const root = modalRoot(el);
-        if (!root) return;
-        if (root.matches('[data-testid="geofencing-modal"], [data-section-type="geofencing"]')) return;
-        const txt = (el.textContent || '').trim().toLowerCase();
-        if (TEXT_MATCHES.includes(txt)) tryClick(el);
-      });
-    });
-
-    const modalScopedSelectors = [
-      '[role="dialog"] button:has-text("Accept All")',
-      '[role="dialog"] button:has-text("Accept")',
-      '[role="dialog"] button:has-text("I Agree")',
-      '[role="dialog"] button:has-text("Got it")',
-      '[aria-modal="true"] button:has-text("Accept All")',
-      '[aria-modal="true"] button:has-text("Accept")',
-      '[class*="modal" i]:not([data-testid="geofencing-modal"]) button:has-text("Accept All")',
-      '[class*="modal" i]:not([data-testid="geofencing-modal"]) button:has-text("Accept")',
-      '[class*="popup" i] button:has-text("Accept All")',
-      '[class*="popup" i] button:has-text("Accept")',
-      '#onetrust-accept-btn-handler',
-      '.cc-btn',
-      '.cookie-consent button',
-    ];
-    const selectors = [
-      'button[aria-label="Close"]', 'button[aria-label="close"]',
-      '[aria-label*="close" i]',
-      '[class*="modal" i] [class*="close" i]',
-      '[class*="popup" i] [class*="close" i]',
-      '[class*="overlay" i] [class*="close" i]',
-      '[class*="dialog" i] [class*="close" i]',
-      'button[class*="dismiss" i]', '[id*="close" i]',
-      '[data-testid="geofencing-modal"] button:has(.sr-only)',
-      '[data-section-type="geofencing"] button:has(.sr-only)',
-      'button:has-text("Allow all")', 'button:has-text("No thanks")',
-      'a:has-text("No thanks")', 'button:has-text("No, thanks")',
-      ...modalScopedSelectors,
-    ];
-    for (const frame of pg.frames()) {
-      for (const sel of selectors) {
-        try {
-          const el = await frame.$(sel);
-          if (el && await el.isVisible()) {
-            await el.click({ timeout: 500 });
-            await pg.waitForTimeout(300);
-          }
-        } catch { /* skip */ }
-      }
-    }
-    try { await pg.keyboard.press('Escape'); } catch { /* skip */ }
-    await pg.waitForTimeout(400);
-  };
-
-  if (afterLoad) {
-    await pg.waitForTimeout(2500);
-    await dismissOnce();
-    await pg.waitForTimeout(1000);
-    await dismissOnce();
-  } else {
-    await dismissOnce();
-  }
-}
-
 async function waitForHydration(pg, {
   timeoutMs = 20000,
   sectionRootSelector = '[id^="shopify-section"]',
   sectionTypeAttribute = 'data-section-type',
   hydrationMinHtmlLength = 80,
 } = {}) {
-  // Wait until typed section shells (Shopify) or main content (generic sites)
-  // have meaningful inner HTML, or timeout.
   await pg.evaluate(async ({ timeout, sectionRootSelector, sectionTypeAttribute, hydrationMinHtmlLength }) => {
     const deadline = Date.now() + timeout;
     const minLen = hydrationMinHtmlLength || 80;
@@ -331,29 +240,8 @@ async function waitForHydration(pg, {
   }, { timeout: timeoutMs, sectionRootSelector, sectionTypeAttribute, hydrationMinHtmlLength });
 }
 
-async function scrollToLazyLoad(pg) {
-  await pg.evaluate(() => new Promise((resolve) => {
-    let timer;
-    const done = () => { obs.disconnect(); resolve(); };
-    const obs = new MutationObserver(() => { clearTimeout(timer); timer = setTimeout(done, 800); });
-    obs.observe(document.body, { childList: true, subtree: true, attributes: true });
-    timer = setTimeout(done, 800);
-  }));
-
-  await pg.evaluate(() => new Promise((resolve) => {
-    let total = 0; const step = 400;
-    const timer = setInterval(() => {
-      window.scrollBy(0, step); total += step;
-      if (total >= document.body.scrollHeight) { clearInterval(timer); window.scrollTo(0, 0); resolve(); }
-    }, 120);
-  }));
-  await pg.waitForTimeout(500);
-}
-
-async function revealHiddenUi(pg, { mobile = false, skipNavHover = false } = {}) {
-  // Surfaces markup that only appears after hover / menu open — critical for
-  // nav submenus, cart drawer shells, and accordion content.
-  if (skipNavHover) return;
+async function revealHiddenUi(pg, { mobile = false, skipNavHover = false, readOnly = false } = {}) {
+  if (skipNavHover || readOnly) return;
 
   if (mobile) {
     try {
@@ -535,7 +423,12 @@ async function tapLeavesPage(el, stayUrl) {
 const PRODUCT_INTERACTION_SCOPE =
   '[data-section-type="main-product"], [data-section-type="product-details-v2"], [data-section-type="style-panel"], [data-section-type="product-size-chart"]';
 
-async function sweepInteractions(pg, cdpClient, useTap, { productPage = false, stayUrl = pg.url(), readOnly = false } = {}) {
+async function sweepInteractions(
+  pg,
+  cdpClient,
+  useTap,
+  { productPage = false, stayUrl = pg.url(), readOnly = false, scrollOnly = false } = {}
+) {
   const unblockNav = await blockOffPageNavigations(pg, stayUrl);
   await preventNavigationDuringSweep(pg);
 
@@ -563,64 +456,65 @@ async function sweepInteractions(pg, cdpClient, useTap, { productPage = false, s
     const cdpAnimations = [];
     cdpClient.on('Animation.animationStarted', (a) => cdpAnimations.push({ t: Date.now(), ...a }));
 
-    const height = await pg.evaluate(() => document.body.scrollHeight);
+    const height = await pg.evaluate(() => Math.min(document.body.scrollHeight, window.innerHeight * 14));
     for (let y = 0; y < height; y += 200) {
       await pg.evaluate((yy) => window.scrollTo(0, yy), y);
-      await pg.waitForTimeout(150);
+      await pg.waitForTimeout(120);
     }
     await pg.evaluate(() => window.scrollTo(0, 0));
 
-    const pointerMatchCount = await pg.evaluate((scope) => {
-      const all = document.querySelectorAll(scope ? `${scope} *` : 'body *');
-      let count = 0;
-      for (let i = 0; i < all.length && count < 40; i++) {
-        if (getComputedStyle(all[i]).cursor === 'pointer') {
-          all[i].setAttribute('data-clone-pointer-target', String(count));
-          count++;
+    if (!scrollOnly) {
+      const pointerMatchCount = await pg.evaluate((scope) => {
+        const all = document.querySelectorAll(scope ? `${scope} *` : 'body *');
+        let count = 0;
+        for (let i = 0; i < all.length && count < 40; i++) {
+          if (getComputedStyle(all[i]).cursor === 'pointer') {
+            all[i].setAttribute('data-clone-pointer-target', String(count));
+            count++;
+          }
         }
+        return count;
+      }, productPage ? PRODUCT_INTERACTION_SCOPE : null);
+      const pointerHandles = [];
+      for (let i = 0; i < pointerMatchCount; i++) {
+        const h = await pg.$(`[data-clone-pointer-target="${i}"]`);
+        if (h) pointerHandles.push(h);
       }
-      return count;
-    }, productPage ? PRODUCT_INTERACTION_SCOPE : null);
-    const pointerHandles = [];
-    for (let i = 0; i < pointerMatchCount; i++) {
-      const h = await pg.$(`[data-clone-pointer-target="${i}"]`);
-      if (h) pointerHandles.push(h);
-    }
-    // Mobile: never tap off-page <a> (product cards / nav). Those native taps
-    // bypass JS preventDefault and unload the page to about:blank.
-    const interactionSelector = useTap
-      ? (productPage
-        ? `${PRODUCT_INTERACTION_SCOPE} button, ${PRODUCT_INTERACTION_SCOPE} summary, ${PRODUCT_INTERACTION_SCOPE} [role="button"]`
-        : 'button, summary, [role="button"], [aria-expanded="false"], [data-header-menu-toggle], [data-menu-toggle], [class*="menu-toggle"], [class*="hamburger"]')
-      : (productPage
-        ? `${PRODUCT_INTERACTION_SCOPE} button, ${PRODUCT_INTERACTION_SCOPE} summary, ${PRODUCT_INTERACTION_SCOPE} [role="button"]`
-        : 'a, button, [role="button"]');
-    const stdHandles = await pg.$$(interactionSelector);
-    const allHandles = [...stdHandles, ...pointerHandles].slice(0, productPage ? 40 : 80);
 
-    for (const el of allHandles) {
-      try {
-        if (useTap && readOnly) continue;
-        if (useTap && await tapLeavesPage(el, stayUrl)) continue;
-        if (useTap) { await el.tap({ timeout: 500 }); } else { await el.hover({ timeout: 500 }); }
-        await pg.waitForTimeout(80);
-      } catch { /* skip */ }
-    }
+      const interactionSelector = useTap
+        ? (productPage
+          ? `${PRODUCT_INTERACTION_SCOPE} button, ${PRODUCT_INTERACTION_SCOPE} summary, ${PRODUCT_INTERACTION_SCOPE} [role="button"]`
+          : 'button, summary, [role="button"], [aria-expanded="false"], [data-header-menu-toggle], [data-menu-toggle], [class*="menu-toggle"], [class*="hamburger"]')
+        : (productPage
+          ? `${PRODUCT_INTERACTION_SCOPE} button, ${PRODUCT_INTERACTION_SCOPE} summary, ${PRODUCT_INTERACTION_SCOPE} [role="button"]`
+          : 'a, button, [role="button"]');
+      const stdHandles = await pg.$$(interactionSelector);
+      const allHandles = [...stdHandles, ...pointerHandles].slice(0, productPage ? 40 : 80);
 
-    if (useTap && !readOnly) {
-      await sweepSwipeableElements(pg, cdpClient);
-    }
-
-    for (const s of readOnly ? [] : productPage
-      ? ['[data-section-type="product-details-v2"] summary', '[data-section-type="main-product"] [aria-expanded="false"]']
-      : ['[aria-expanded="false"]', '[class*="menu-toggle"]', '[class*="hamburger"]', 'summary']) {
-      const els = await pg.$$(s);
-      for (const el of els.slice(0, 5)) {
+      for (const el of allHandles) {
         try {
+          if (useTap && readOnly) continue;
           if (useTap && await tapLeavesPage(el, stayUrl)) continue;
-          await el.click({ timeout: 500 });
-          await pg.waitForTimeout(200);
+          if (useTap) { await el.tap({ timeout: 500 }); } else { await el.hover({ timeout: 500 }); }
+          await pg.waitForTimeout(80);
         } catch { /* skip */ }
+      }
+
+      if (useTap && !readOnly) {
+        await sweepSwipeableElements(pg, cdpClient);
+      }
+
+      for (const s of readOnly ? [] : productPage
+        ? ['[data-section-type="product-details-v2"] summary', '[data-section-type="main-product"] [aria-expanded="false"]']
+        : ['[aria-expanded="false"]', '[class*="menu-toggle"]', '[class*="hamburger"]', 'summary']) {
+        const els = await pg.$$(s);
+        for (const el of els.slice(0, 5)) {
+          try {
+            if (useTap && await tapLeavesPage(el, stayUrl)) continue;
+            await el.click({ timeout: 500 });
+            await pg.waitForTimeout(200);
+          } catch { /* skip */ }
+        }
       }
     }
 
@@ -639,7 +533,7 @@ async function collectDomAssetRefs(page, baseUrl) {
     const sel = (el) => el.tagName.toLowerCase() + (el.classList?.length ? '.' + [...el.classList].join('.') : '');
 
     const add = (url, selector, source) => {
-      if (!url || /^data:/i.test(url)) return;
+      if (!url || /^data:|^blob:/i.test(url)) return;
       refs.push({ url, selector, source });
     };
 
@@ -657,9 +551,13 @@ async function collectDomAssetRefs(page, baseUrl) {
       if (srcset) srcset.split(',').forEach((part) => add(part.trim().split(/\s+/)[0], sel(el), 'source[srcset]'));
     });
 
-    document.querySelectorAll('video[src], video[poster]').forEach((el) => {
-      add(el.currentSrc || el.src, sel(el), 'video');
+    document.querySelectorAll('video[src], video[poster], audio[src]').forEach((el) => {
+      add(el.currentSrc || el.src, sel(el), el.tagName.toLowerCase());
       add(el.getAttribute('poster'), sel(el) + ' (poster)', 'video[poster]');
+    });
+
+    document.querySelectorAll('spline-viewer[url], model-viewer[src], lottie-player[src], dotlottie-player[src], [data-lottie-src], [data-src*=".glb"], [data-src*=".riv"]').forEach((el) => {
+      add(el.getAttribute('url') || el.getAttribute('src') || el.getAttribute('data-lottie-src') || el.getAttribute('data-src'), sel(el), '3d-or-motion-el');
     });
 
     document.querySelectorAll('[style*="url("]').forEach((el) => {
@@ -671,7 +569,7 @@ async function collectDomAssetRefs(page, baseUrl) {
       add(el.data || el.src, sel(el), 'object');
     });
 
-    document.querySelectorAll('link[rel*="icon"][href], link[rel="preload"][as="image"][href]').forEach((el) => {
+    document.querySelectorAll('link[rel*="icon"][href], link[rel="preload"][href]').forEach((el) => {
       add(el.href, 'link[rel=' + el.rel + ']', 'link');
     });
 
@@ -748,49 +646,126 @@ async function extractSectionSnapshots(page, outDir, extraction = {}) {
   return index;
 }
 
-async function downloadThemeAssets(page, targetUrl, outDir) {
+/**
+ * Download app & motion/3D JS bundles (Next.js, Nuxt, Vite, Framer, Webflow, CDNs)
+ * concurrently and return their text for static motion/shader/3D URL analysis.
+ */
+async function downloadAndAnalyzeBundles(page, targetUrl, outDir, networkScriptUrls, capturedChunks = new Map()) {
   await fs.mkdir(`${outDir}/scripts`, { recursive: true });
+  await fs.mkdir(`${outDir}/chunks`, { recursive: true });
   const origin = new URL(targetUrl).origin;
-  const refs = await page.evaluate(() => {
+
+  const domScriptRefs = await page.evaluate(() => {
     const urls = new Set();
     for (const s of document.scripts) {
       if (s.src) urls.add(s.src);
     }
-    for (const l of document.querySelectorAll('link[rel="modulepreload"], link[rel="stylesheet"]')) {
+    for (const l of document.querySelectorAll('link[rel="modulepreload"], link[rel="preload"][as="script"]')) {
       if (l.href) urls.add(l.href);
     }
     return [...urls];
   });
 
-  const manifest = [];
-  for (const raw of refs) {
-    const resolved = unwrapProxyUrl(raw, targetUrl);
-    let sameOrigin = false;
-    try {
-      sameOrigin = new URL(resolved).origin === origin;
-    } catch { /* skip */ }
-    const isThemeAsset = /\/assets\/|\/t\/\d+\/assets\//i.test(resolved);
-    const isMotionLib = MOTION_SCRIPT_RE.test(resolved);
-    if (!sameOrigin && !isMotionLib) continue;
-    if (sameOrigin && !isThemeAsset && !isMotionLib) continue;
+  const allCandidates = [...new Set([...domScriptRefs, ...networkScriptUrls])]
+    .map((u) => {
+      try { return unwrapProxyUrl(u, targetUrl); } catch { return null; }
+    })
+    .filter((u) => u && shouldDownloadBundle(u, origin))
+    .slice(0, 60);
 
-    const basename = path.basename(new URL(resolved).pathname) || 'asset';
+  const usedNames = new Set();
+  const bundlesForAnalysis = [];
+  const sourcemapHits = [];
+
+  const manifest = await runPool(allCandidates, DOWNLOAD_CONCURRENCY, async (resolved, idx) => {
+    const u = new URL(resolved);
+    let basename = path.basename(u.pathname) || `bundle-${idx}.js`;
+    if (!/\.(m?js|cjs|css)$/i.test(basename)) basename += '.js';
+    if (usedNames.has(basename)) {
+      const hash = crypto.createHash('md5').update(resolved).digest('hex').slice(0, 5);
+      const ext = path.extname(basename);
+      basename = `${path.basename(basename, ext)}-${hash}${ext}`;
+    }
+    usedNames.add(basename);
     const localPath = `scripts/${basename}`;
+
     try {
-      const res = await page.request.get(resolved);
+      const res = await withRetry(() => page.request.get(resolved, { timeout: 25000 }));
       if (!res.ok()) {
-        manifest.push({ resolvedUrl: resolved, error: `HTTP ${res.status()}` });
-        continue;
+        return { resolvedUrl: resolved, error: `HTTP ${res.status()}` };
       }
       const buf = await res.body();
+      if (buf.length > 10_000_000) {
+        return { resolvedUrl: resolved, error: `Skipped (>10MB: ${buf.length} bytes)` };
+      }
       await fs.writeFile(`${outDir}/${localPath}`, buf);
-      manifest.push({ localPath, resolvedUrl: resolved, bytes: buf.length });
+
+      const text = buf.toString('utf8');
+      bundlesForAnalysis.push({ localPath, resolvedUrl: resolved, text });
+
+      // Check for public sourceMappingURL and auto-unpack original app sources
+      const smMatch = text.match(/\/\/#\s*sourceMappingURL=(.+\.map)\s*$/m);
+      if (smMatch) {
+        try {
+          const mapUrl = new URL(smMatch[1].trim(), resolved).href;
+          const mapRes = await page.request.get(mapUrl, { timeout: 15000 }).catch(() => null);
+          if (mapRes?.ok()) {
+            const mapText = await mapRes.text().catch(() => '');
+            let unpackedCount = 0;
+            if (mapText && mapText.length < 15_000_000 && mapText.trimStart().startsWith('{')) {
+              const mapJson = JSON.parse(mapText);
+              const { unpackedFiles } = await unpackSourcemap(mapJson, mapUrl, outDir);
+              unpackedCount = unpackedFiles.length;
+              for (const uf of unpackedFiles) {
+                bundlesForAnalysis.push({
+                  localPath: uf.localPath,
+                  resolvedUrl: mapUrl,
+                  text: uf.text,
+                });
+              }
+            }
+            sourcemapHits.push({ script: resolved, map: mapUrl, unpackedFiles: unpackedCount });
+          }
+        } catch { /* skip */ }
+      }
+
+      return { localPath, resolvedUrl: resolved, bytes: buf.length };
     } catch (e) {
-      manifest.push({ resolvedUrl: resolved, error: e.message });
+      return { resolvedUrl: resolved, error: e.message };
     }
+  });
+
+  // Persist lazy-loaded JS chunks captured directly from runtime network responses
+  const chunksManifest = [];
+  const usedChunkNames = new Set();
+  for (const [chunkUrl, buf] of capturedChunks.entries()) {
+    try {
+      const u = new URL(chunkUrl);
+      let base = path.basename(u.pathname) || 'chunk.js';
+      if (!/\.(m?js|cjs)$/i.test(base)) base += '.js';
+      if (usedChunkNames.has(base)) {
+        const hash = crypto.createHash('md5').update(chunkUrl).digest('hex').slice(0, 5);
+        const ext = path.extname(base);
+        base = `${path.basename(base, ext)}-${hash}${ext}`;
+      }
+      usedChunkNames.add(base);
+      const localPath = `chunks/${base}`;
+      await fs.writeFile(`${outDir}/${localPath}`, buf);
+      chunksManifest.push({ localPath, resolvedUrl: chunkUrl, bytes: buf.length });
+      if (!bundlesForAnalysis.some((b) => b.resolvedUrl === chunkUrl)) {
+        bundlesForAnalysis.push({ localPath, resolvedUrl: chunkUrl, text: buf.toString('utf8') });
+      }
+    } catch { /* skip malformed chunk */ }
   }
+  await fs.writeFile(`${outDir}/chunks-manifest.json`, JSON.stringify(chunksManifest, null, 2));
+
   await fs.writeFile(`${outDir}/scripts-manifest.json`, JSON.stringify(manifest, null, 2));
-  return manifest;
+  await fs.writeFile(`${outDir}/sourcemaps-found.json`, JSON.stringify(sourcemapHits, null, 2));
+
+  const bundleAnalysis = analyzeBundles(bundlesForAnalysis, targetUrl);
+  await writeBundleAnalysis(bundleAnalysis, outDir);
+
+  return { manifest, sourcemapHits, bundleAnalysis };
 }
 
 async function extractPageMetadata(page, targetUrl, sectionsIndex) {
@@ -813,97 +788,159 @@ async function extractPageMetadata(page, targetUrl, sectionsIndex) {
 }
 
 async function downloadAssets(page, assetUrlMap, outDir) {
-  const manifest = [];
+  const entries = [...assetUrlMap.entries()].filter(([resolvedUrl, meta]) =>
+    shouldCollectAsset(resolvedUrl, meta.contentType || '') || meta.forceCollect
+  );
   let counter = 0;
 
-  for (const [resolvedUrl, { originalRefs, selectors, sources }] of assetUrlMap) {
-    if (!shouldCollectAsset(resolvedUrl)) continue;
+  const results = await runPool(entries, DOWNLOAD_CONCURRENCY, async ([resolvedUrl, { originalRefs, selectors, sources, contentType }]) => {
     try {
-      const res = await page.request.get(resolvedUrl);
+      const res = await withRetry(() => page.request.get(resolvedUrl, { timeout: 30000 }));
       if (!res.ok()) {
-        manifest.push({ resolvedUrl, error: `HTTP ${res.status()}`, usedIn: [...selectors], sources: [...sources] });
-        continue;
+        return { resolvedUrl, error: `HTTP ${res.status()}`, usedIn: [...selectors], sources: [...sources] };
       }
+      const resCt = res.headers()['content-type'] || contentType || '';
       const buf = await res.body();
+      if (buf.length > 40_000_000) {
+        return { resolvedUrl, error: `Skipped (>40MB: ${buf.length} bytes)`, usedIn: [...selectors], sources: [...sources] };
+      }
       const urlExt = (path.extname(new URL(resolvedUrl).pathname).split('?')[0] || '').toLowerCase();
-      const ext = sniffAssetExt(buf, urlExt);
+      const ext = sniffAssetExt(buf, urlExt, resCt);
       if (!ext) {
-        manifest.push({ resolvedUrl, error: 'Not a valid asset (HTML or unknown)', usedIn: [...selectors], sources: [...sources] });
-        continue;
+        return { resolvedUrl, error: 'Not a valid asset (HTML or unknown)', usedIn: [...selectors], sources: [...sources] };
       }
 
       const hash = crypto.createHash('md5').update(buf).digest('hex').slice(0, 6);
-      const subfolder = ext === '.svg' || ext === '.ico' ? 'icons'
-        : ['.mp4', '.webm', '.mov'].includes(ext) ? 'video'
-        : ext.match(/woff|ttf|otf|eot/) ? 'fonts'
-        : ext === '.riv' || ext === '.wasm' ? 'rive'
-        : 'images';
-      const namePrefix = subfolder === 'icons' ? 'icon'
-        : subfolder === 'video' ? 'video'
-        : subfolder === 'fonts' ? 'font'
-        : subfolder === 'rive' ? 'rive'
-        : 'img';
+      const subfolder = classifySubfolder(ext);
+      const namePrefix = namePrefixForSubfolder(subfolder);
       const cleanName = `${namePrefix}-${counter++}-${hash}${ext}`;
-      await fs.writeFile(`${outDir}/assets/${subfolder}/${cleanName}`, buf);
-      manifest.push({
-        localPath: `assets/${subfolder}/${cleanName}`,
+      const localPath = `assets/${subfolder}/${cleanName}`;
+      await fs.writeFile(`${outDir}/${localPath}`, buf);
+      return {
+        localPath,
         resolvedUrl,
         originalRefs: [...originalRefs],
         usedIn: [...selectors],
         sources: [...sources],
         bytes: buf.length,
-      });
+      };
     } catch (e) {
-      manifest.push({ resolvedUrl, error: e.message, usedIn: [...selectors], sources: [...sources] });
+      return { resolvedUrl, error: e.message, usedIn: [...selectors], sources: [...sources] };
     }
-  }
-  return manifest;
+  });
+
+  return results.filter(Boolean);
 }
 
-export async function extractPage(targetUrl, outDir = './extracted') {
+export async function extractPage(targetUrl, outDir = './extracted', { transitions = false } = {}) {
   const config = loadSiteConfig();
   const extraction = config.extraction || {};
+  const desktopVp = extraction.desktopViewport || { width: 1440, height: 900 };
   const productPattern = extraction.productPagePathPattern
     ? new RegExp(extraction.productPagePathPattern)
     : /\/products\/[^/]+/;
   const isProductPage = productPattern.test(new URL(targetUrl).pathname);
-  await fs.mkdir(`${outDir}/assets/images`, { recursive: true });
-  await fs.mkdir(`${outDir}/assets/fonts`, { recursive: true });
-  await fs.mkdir(`${outDir}/assets/icons`, { recursive: true });
-  await fs.mkdir(`${outDir}/assets/video`, { recursive: true });
-  await fs.mkdir(`${outDir}/assets/rive`, { recursive: true });
-  await fs.mkdir(`${outDir}/videos`, { recursive: true });
-  await fs.mkdir(`${outDir}/sections`, { recursive: true });
-  await fs.mkdir(`${outDir}/scripts`, { recursive: true });
 
-  const networkAssetUrls = new Set();
+  const assetDirs = ['images', 'fonts', 'icons', 'video', 'audio', 'rive', 'lottie', '3d', 'shaders'];
+  await Promise.all([
+    ...assetDirs.map((d) => fs.mkdir(`${outDir}/assets/${d}`, { recursive: true })),
+    fs.mkdir(`${outDir}/videos`, { recursive: true }),
+    fs.mkdir(`${outDir}/sections`, { recursive: true }),
+    fs.mkdir(`${outDir}/scripts`, { recursive: true }),
+    fs.mkdir(`${outDir}/shaders`, { recursive: true }),
+  ]);
+
+  const networkAssets = new Map(); // url -> { contentType, forceCollect }
+  const networkScriptUrls = new Set();
+  const capturedChunks = new Map(); // url -> Buffer (lazy-loaded JS chunks)
+  const pageOrigin = new URL(targetUrl).origin;
 
   const authCookies = await loadAuthCookies();
   const readOnly = !!authCookies;
-  READ_ONLY = readOnly;
 
-  const browser = await launchBrowser();
+  const browser = await launchBrowser({ args: GL_ARGS });
   try {
-    const desktopContext = await browser.newContext({ recordVideo: { dir: `${outDir}/videos` } });
+    const wantVideo = process.env.RECORD_VIDEO === '1';
+    let desktopContext = await createStealthContext(browser, {
+      viewport: desktopVp,
+      ...(wantVideo ? { recordVideo: { dir: `${outDir}/videos`, size: desktopVp } } : {}),
+    });
+    await desktopContext.addInitScript(WEBGL_INTERCEPTOR_INIT_SCRIPT);
     if (readOnly) await applyAuth(desktopContext, authCookies);
-    const page = await desktopContext.newPage();
+
+    let page;
+    try {
+      page = await desktopContext.newPage();
+    } catch (err) {
+      if (wantVideo && /ffmpeg/i.test(String(err?.message || err))) {
+        console.warn('[extract-page] Playwright ffmpeg not installed; retrying without video recording.');
+        await desktopContext.close().catch(() => {});
+        desktopContext = await createStealthContext(browser, { viewport: desktopVp });
+        await desktopContext.addInitScript(WEBGL_INTERCEPTOR_INIT_SCRIPT);
+        if (readOnly) await applyAuth(desktopContext, authCookies);
+        page = await desktopContext.newPage();
+      } else {
+        throw err;
+      }
+    }
     const client = await desktopContext.newCDPSession(page);
 
-    page.on('response', (response) => {
-      const url = response.url();
-      const ct = response.headers()['content-type'] || '';
-      if (shouldCollectAsset(url) || /image\/|font\/|video\//i.test(ct) || /\.riv(\?|$)/i.test(url) || /rive/i.test(ct)) {
-        networkAssetUrls.add(url);
-      }
+    page.on('response', async (response) => {
+      try {
+        const url = response.url();
+        const ct = response.headers()['content-type'] || '';
+        if (/javascript|ecmascript/i.test(ct) || /\.(m?js|cjs)(\?|$)/i.test(url)) {
+          networkScriptUrls.add(url);
+          if (response.ok() && shouldDownloadBundle(url, pageOrigin) && !capturedChunks.has(url) && capturedChunks.size < 80) {
+            const cl = parseInt(response.headers()['content-length'] || '0', 10);
+            if (!(cl > 5_000_000)) {
+              const buf = await response.body().catch(() => null);
+              if (buf && buf.length > 0 && buf.length <= 5_000_000) {
+                capturedChunks.set(url, buf);
+              }
+            }
+          }
+        }
+        if (shouldCollectAsset(url, ct)) {
+          networkAssets.set(url, { contentType: ct, forceCollect: false });
+          return;
+        }
+        // Inspect moderate JSON responses for Lottie or glTF payloads
+        if (/application\/json/i.test(ct) && response.ok()) {
+          const cl = parseInt(response.headers()['content-length'] || '0', 10);
+          if (cl > 0 && cl > 5_000_000) return;
+          const text = await response.text().catch(() => '');
+          if (text && text.length < 5_000_000 && text.trimStart().startsWith('{')) {
+            const parsed = JSON.parse(text);
+            if (isLottieJson(parsed) || isGltfJson(parsed)) {
+              networkAssets.set(url, { contentType: ct, forceCollect: true });
+            }
+          }
+          return;
+        }
+        // Inspect extensionless binary / octet-stream responses by magic bytes (signed API 3D/Rive/font URLs)
+        if ((!ct || /octet-stream|binary/i.test(ct)) && response.ok()) {
+          const cl = parseInt(response.headers()['content-length'] || '0', 10);
+          if (cl > 0 && cl > 25_000_000) return;
+          const buf = await response.body().catch(() => null);
+          if (buf && buf.length >= 4 && buf.length <= 25_000_000) {
+            const magicExt = sniffAssetExt(buf, '', ct);
+            if (magicExt) {
+              networkAssets.set(url, { contentType: ct, forceCollect: true });
+            }
+          }
+        }
+      } catch { /* ignore response inspection errors */ }
     });
 
     await page.goto(targetUrl, PAGE_GOTO_OPTIONS);
     await assertExpectedPage(page, targetUrl, 'after desktop load');
-    await guardPage(page, targetUrl, 'closePopups afterLoad', () => closePopups(page, { afterLoad: true }));
+    await waitForPreloaderGone(page);
+    await guardPage(page, targetUrl, 'closePopups afterLoad', () => closePopups(page, { afterLoad: true, readOnly }));
     await guardPage(page, targetUrl, 'waitForHydration', () => waitForHydration(page, extraction));
     await guardPage(page, targetUrl, 'scrollToLazyLoad', () => scrollToLazyLoad(page));
-    await guardPage(page, targetUrl, 'closePopups', () => closePopups(page));
-    await guardPage(page, targetUrl, 'revealHiddenUi', () => revealHiddenUi(page, { mobile: false, skipNavHover: isProductPage }));
+    await guardPage(page, targetUrl, 'closePopups', () => closePopups(page, { readOnly }));
+    await guardPage(page, targetUrl, 'revealHiddenUi', () => revealHiddenUi(page, { mobile: false, skipNavHover: isProductPage, readOnly }));
     await guardPage(page, targetUrl, 'waitForHydration post-reveal', () => waitForHydration(page, extraction));
 
     const sectionsIndex = await extractSectionSnapshots(page, outDir, extraction);
@@ -913,6 +950,7 @@ export async function extractPage(targetUrl, outDir = './extracted') {
     const pageMeta = await extractPageMetadata(page, targetUrl, sectionsIndex);
     await fs.writeFile(`${outDir}/page-metadata.json`, JSON.stringify(pageMeta, null, 2));
 
+    // Extract stylesheets (DOM + adoptedStyleSheets + cross-origin fetch)
     const cssChunks = await page.evaluate(() => {
       const chunks = [];
       const sheets = [...document.styleSheets];
@@ -929,17 +967,15 @@ export async function extractPage(targetUrl, outDir = './extracted') {
       }
       return chunks;
     });
-    const fetched = await Promise.all(
-      cssChunks
-        .filter((c) => c.css === null)
-        .map((c) =>
-          page.request
-            .get(c.base)
-            .then(async (r) => ({ base: c.base, css: await r.text() }))
-            .catch(() => ({ base: c.base, css: '' }))
-        )
+    const fetchedCss = await runPool(
+      cssChunks.filter((c) => c.css === null),
+      DOWNLOAD_CONCURRENCY,
+      async (c) => page.request
+        .get(c.base, { timeout: 20000 })
+        .then(async (r) => ({ base: c.base, css: await r.text() }))
+        .catch(() => ({ base: c.base, css: '' }))
     );
-    const allChunks = [...cssChunks.filter((c) => c.css !== null), ...fetched];
+    const allChunks = [...cssChunks.filter((c) => c.css !== null), ...fetchedCss];
     const allCss = allChunks.map((c) => c.css).join('\n\n');
     await fs.writeFile(`${outDir}/styles.css`, allCss);
 
@@ -947,40 +983,41 @@ export async function extractPage(targetUrl, outDir = './extracted') {
     await fs.writeFile(`${outDir}/css-variables.json`, JSON.stringify(cssVariables, null, 2));
     const computedVars = await captureComputedVariables(page, outDir);
 
-    const scriptsManifest = await downloadThemeAssets(page, targetUrl, outDir);
+    // Save runtime-intercepted WebGL/WebGL2/WebGPU shaders
+    const shaderIndex = await saveCapturedShaders(page, outDir);
 
-    const motion = await captureMotion(page, outDir, networkAssetUrls);
+    // Download & statically analyze JS bundles (motion timelines, 3D loaders, inline shaders, lazy 3D URLs)
+    const { manifest: scriptsManifest, sourcemapHits, bundleAnalysis } =
+      await downloadAndAnalyzeBundles(page, targetUrl, outDir, networkScriptUrls, capturedChunks);
+
+    const networkAssetUrls = new Set(networkAssets.keys());
+    const motion = await captureMotion(page, outDir, networkAssetUrls, bundleAnalysis, shaderIndex);
     await fs.writeFile(`${outDir}/libraries.json`, JSON.stringify({
       found: motion.libraries,
       scriptHints: motion.scriptHints,
     }, null, 2));
 
-    const scriptSrcsForMaps = await page.evaluate(() => [...document.scripts].map((s) => s.src).filter(Boolean));
-    const sourcemapHits = [];
-    for (const src of scriptSrcsForMaps) {
-      try {
-        const text = await (await page.request.get(src)).text();
-        const match = text.match(/\/\/# sourceMappingURL=(.+\.map)\s*$/m);
-        if (match) {
-          const mapUrl = new URL(match[1], src).href;
-          const mapRes = await page.request.get(mapUrl).catch(() => null);
-          if (mapRes?.ok()) sourcemapHits.push({ script: src, map: mapUrl });
-        }
-      } catch { /* skip */ }
-    }
-    await fs.writeFile(`${outDir}/sourcemaps-found.json`, JSON.stringify(sourcemapHits, null, 2));
-
+    // Aggregate all asset URLs: DOM + computed backgrounds + CSS + network + bundle-discovered lazy 3D URLs
     const assetUrlMap = new Map();
-    const addAssetRef = (url, selector, source) => {
+    const addAssetRef = (url, selector, source, extra = {}) => {
       if (!url) return;
-      const resolved = unwrapProxyUrl(url, targetUrl);
+      let resolved;
+      try { resolved = unwrapProxyUrl(url, targetUrl); } catch { return; }
       if (!assetUrlMap.has(resolved)) {
-        assetUrlMap.set(resolved, { originalRefs: new Set(), selectors: new Set(), sources: new Set() });
+        assetUrlMap.set(resolved, {
+          originalRefs: new Set(),
+          selectors: new Set(),
+          sources: new Set(),
+          contentType: extra.contentType || '',
+          forceCollect: Boolean(extra.forceCollect),
+        });
       }
       const entry = assetUrlMap.get(resolved);
       entry.originalRefs.add(url);
       if (selector) entry.selectors.add(selector);
       entry.sources.add(source);
+      if (extra.contentType && !entry.contentType) entry.contentType = extra.contentType;
+      if (extra.forceCollect) entry.forceCollect = true;
     };
 
     const domRefs = await collectDomAssetRefs(page, targetUrl);
@@ -990,13 +1027,22 @@ export async function extractPage(targetUrl, outDir = './extracted') {
     for (const { url, selector } of bgRefs) addAssetRef(url, selector, 'computed-background');
 
     for (const { base, css } of allChunks) {
-      for (const url of extractCssAssetUrls(css, base)) addAssetRef(url, null, `css:${base}`);
+      for (const url of extractCssAssetUrls(css, base)) {
+        const isFont = /\.(woff2?|ttf|otf)(\?|$)/i.test(url);
+        addAssetRef(url, null, `css:${base}`, isFont ? { forceCollect: true } : {});
+      }
     }
 
-    for (const url of networkAssetUrls) addAssetRef(url, null, 'network');
+    for (const [url, meta] of networkAssets) addAssetRef(url, null, 'network', meta);
+
+    for (const url of bundleAnalysis.discoveredAssetUrls || []) {
+      addAssetRef(url, null, 'bundle-string', { forceCollect: true });
+    }
 
     const manifest = await downloadAssets(page, assetUrlMap, outDir);
     await fs.writeFile(`${outDir}/asset-manifest.json`, JSON.stringify(manifest, null, 2));
+    const fontsManifest = buildFontsManifest(allChunks, manifest, targetUrl);
+    await fs.writeFile(`${outDir}/fonts-manifest.json`, JSON.stringify(fontsManifest, null, 2));
 
     const tokens = await page.evaluate(() => {
       const pick = (el) => {
@@ -1023,6 +1069,10 @@ export async function extractPage(targetUrl, outDir = './extracted') {
     await captureChromeBehavior(page, outDir, 'desktop').catch((err) => {
       console.warn('desktop chrome-behavior failed:', err.message);
     });
+    const stackingMap = await captureStackingMap(page, outDir).catch((err) => {
+      console.warn('stacking-map capture failed:', err.message);
+      return { count: 0, layers: [] };
+    });
 
     await assertExpectedPage(page, targetUrl, 'before desktop interaction sweep');
     const desktopRaw = await withTimeout(
@@ -1042,19 +1092,34 @@ export async function extractPage(targetUrl, outDir = './extracted') {
 
     await desktopContext.close();
 
-    const mobileContext = await browser.newContext({ ...devices['iPhone 13'] });
+    let transitionsIndex = null;
+    if (transitions) {
+      transitionsIndex = await captureTransitions(browser, targetUrl, outDir, {
+        viewport: desktopVp,
+        createContextFn: createStealthContext,
+        waitForPreloaderFn: waitForPreloaderGone,
+        gotoOptions: PAGE_GOTO_OPTIONS,
+      }).catch((err) => {
+        console.warn('transitions capture failed:', err.message);
+        return null;
+      });
+    }
+
+    // Mobile pass
+    const mobileContext = await createStealthContext(browser, { ...devices['iPhone 13'] });
     if (readOnly) await applyAuth(mobileContext, authCookies);
     const mobilePage = await mobileContext.newPage();
     const mobileClient = await mobileContext.newCDPSession(mobilePage);
     await mobilePage.goto(targetUrl, PAGE_GOTO_OPTIONS);
     await assertExpectedPage(mobilePage, targetUrl, 'after mobile load');
-    await guardPage(mobilePage, targetUrl, 'mobile closePopups afterLoad', () => closePopups(mobilePage, { afterLoad: true }));
+    await waitForPreloaderGone(mobilePage);
+    await guardPage(mobilePage, targetUrl, 'mobile closePopups afterLoad', () => closePopups(mobilePage, { afterLoad: true, readOnly }));
     await guardPage(mobilePage, targetUrl, 'mobile waitForHydration', () => waitForHydration(mobilePage, extraction));
     await guardPage(mobilePage, targetUrl, 'mobile scrollToLazyLoad', () => scrollToLazyLoad(mobilePage));
-    await guardPage(mobilePage, targetUrl, 'mobile revealHiddenUi', () => revealHiddenUi(mobilePage, { mobile: true, skipNavHover: isProductPage }));
+    await guardPage(mobilePage, targetUrl, 'mobile revealHiddenUi', () => revealHiddenUi(mobilePage, { mobile: true, skipNavHover: isProductPage, readOnly }));
 
     await tagExtractSections(mobilePage, extraction);
-    await guardPage(mobilePage, targetUrl, 'mobile closePopups before shots', () => closePopups(mobilePage));
+    await guardPage(mobilePage, targetUrl, 'mobile closePopups before shots', () => closePopups(mobilePage, { readOnly }));
     await captureSectionScreenshots(mobilePage, outDir, 'mobile', sectionsIndex).catch((err) => {
       console.warn('mobile section screenshots failed:', err.message);
     });
@@ -1073,10 +1138,12 @@ export async function extractPage(targetUrl, outDir = './extracted') {
       );
       await assertExpectedPage(mobilePage, targetUrl, 'after mobile interaction sweep');
     } catch (err) {
-      console.warn('mobile interaction sweep drifted; falling back to scroll-only:', err.message);
+      console.warn('mobile interaction sweep drifted; reloading and falling back to scroll-only:', err.message);
       try {
+        await mobilePage.goto(targetUrl, PAGE_GOTO_OPTIONS);
+        await waitForPreloaderGone(mobilePage);
         mobileRaw = await withTimeout(
-          sweepInteractions(mobilePage, mobileClient, true, { productPage: true, stayUrl: targetUrl, readOnly }),
+          sweepInteractions(mobilePage, mobileClient, true, { stayUrl: targetUrl, readOnly, scrollOnly: true }),
           SWEEP_TIMEOUT_MS, 'mobile scroll-only sweep',
         );
       } catch (inner) {
@@ -1100,6 +1167,11 @@ export async function extractPage(targetUrl, outDir = './extracted') {
       palette,
       motion,
       computedVarCount: computedVars?.count || 0,
+      shaderIndex,
+      bundleAnalysis,
+      stackingMap,
+      fontsManifest,
+      transitionsIndex,
     });
 
     const emptySections = sectionsIndex.filter((s) => !s.hydrated).map((s) => s.sectionType || s.id);
@@ -1107,8 +1179,15 @@ export async function extractPage(targetUrl, outDir = './extracted') {
       console.warn(`Warning: ${emptySections.length} section(s) still empty after hydration wait: ${emptySections.join(', ')}`);
     }
 
+    const threeDCount = manifest.filter((a) => a.localPath?.startsWith('assets/3d/')).length;
+    const lottieCount = manifest.filter((a) => a.localPath?.startsWith('assets/lottie/')).length;
+
     return {
-      assetCount: manifest.length,
+      assetCount: manifest.filter((a) => a.localPath && !a.error).length,
+      threeDCount,
+      lottieCount,
+      shaderCount: (shaderIndex?.shaderCount || 0) + (bundleAnalysis?.inlineShaders?.length || 0),
+      bundledSnippetCount: bundleAnalysis?.snippets?.length || 0,
       sourcemapCount: sourcemapHits.length,
       sectionCount: sectionsIndex.length,
       hydratedSectionCount: sectionsIndex.filter((s) => s.hydrated).length,
@@ -1121,14 +1200,18 @@ export async function extractPage(targetUrl, outDir = './extracted') {
 }
 
 if (fileURLToPath(import.meta.url) === path.resolve(process.argv[1])) {
-  const [, , targetUrl, outDirArg] = process.argv;
-  if (!targetUrl) { console.error('Usage: node extract-page.mjs <url> [outDir]'); process.exit(1); }
-  const result = await extractPage(targetUrl, outDirArg || './extracted');
+  const rawArgs = process.argv.slice(2);
+  const transitionsFlag = rawArgs.includes('--transitions');
+  const posArgs = rawArgs.filter((a) => !a.startsWith('--'));
+  const [targetUrl, outDirArg] = posArgs;
+  if (!targetUrl) { console.error('Usage: node extract-page.mjs <url> [outDir] [--transitions]'); process.exit(1); }
+  const result = await extractPage(targetUrl, outDirArg || './extracted', { transitions: transitionsFlag });
   console.log(
-    `Done. ${result.assetCount} assets, ${result.scriptCount} theme scripts, ` +
+    `Done. ${result.assetCount} assets (${result.threeDCount} 3D, ${result.lottieCount} Lottie), ` +
+    `${result.shaderCount} shader(s), ${result.scriptCount} bundle(s) (${result.bundledSnippetCount} motion snippets), ` +
     `${result.hydratedSectionCount}/${result.sectionCount} hydrated sections, ` +
-    `${result.sourcemapCount} sourcemap(s). Desktop + mobile interaction sweeps saved. ` +
-    `Inspiration index: ${outDirArg || './extracted'}/inspo-index.md`
+    `${result.sourcemapCount} sourcemap(s). ` +
+    `Index: ${outDirArg || './extracted'}/inspo-index.md`
   );
   if (result.emptySections?.length) {
     console.warn(`Still-empty sections: ${result.emptySections.join(', ')}`);
